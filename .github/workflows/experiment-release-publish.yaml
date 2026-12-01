@@ -227,6 +227,9 @@ jobs:
           gh release upload "$TAG" "${files[@]}" --repo "$GITHUB_REPOSITORY" --clobber
 
       - name: Tell the experiment channel the release is out
+        # The release is published by now. A problem here must not fail the job, or the
+        # Helm chart update after it is skipped.
+        continue-on-error: true
         env:
           WEBHOOK: ${{ secrets.EXPERIMENT_RELEASES_SLACK_WEBHOOK_URL }}
           VERSION: ${{ steps.candidate.outputs.version }}
@@ -241,9 +244,11 @@ jobs:
             | sed -E 's/\[([^]]+)\]\(([^)]+)\)/<\2|\1>/g' || true)
 
           # How long since the newest PR in this release merged.
+          # A number can be an issue, not a PR (e.g. "refs #1996" in a commit message), so
+          # gh pr view can fail. Skip those.
           newest_pr="" newest_merged_at=0
           for number in $(jq -r .body <<< "$release" | grep -oE '\[#[0-9]+\]' | tr -d '[]#' | sort -u); do
-            merged_at=$(gh pr view "$number" --repo "$GITHUB_REPOSITORY" --json mergedAt --jq '.mergedAt // empty')
+            merged_at=$(gh pr view "$number" --repo "$GITHUB_REPOSITORY" --json mergedAt --jq '.mergedAt // empty' 2>/dev/null || true)
             if [ -n "$merged_at" ] && [ "$(date -d "$merged_at" +%s)" -gt "$newest_merged_at" ]; then
               newest_pr="$number"
               newest_merged_at=$(date -d "$merged_at" +%s)
