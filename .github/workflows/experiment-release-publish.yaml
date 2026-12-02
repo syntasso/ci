@@ -18,9 +18,15 @@ on:
   workflow_call:
     inputs:
       component:
-        description: The release-please component, e.g. ske-portal-controller. Also its key in .release-please-manifest.json.
+        description: The release-please component, e.g. ske-portal-controller
         type: string
         required: true
+      path:
+        description: >-
+          Optional. The release-please package path, which is its key in .release-please-manifest.json,
+          e.g. ske-portal-controller/portal-patch. Defaults to the component.
+        type: string
+        default: ''
       image:
         description: The image name without a tag, e.g. ghcr.io/syntasso/ske-portal-controller
         type: string
@@ -173,10 +179,11 @@ jobs:
         env:
           VERSION: ${{ steps.candidate.outputs.version }}
           DIGEST: ${{ steps.candidate.outputs.digest }}
+          MANIFEST_KEY: ${{ inputs.path || inputs.component }}
         run: |
           version_on_main=$(gh api -H "Accept: application/vnd.github.raw" \
             "repos/$GITHUB_REPOSITORY/contents/.release-please-manifest.json?ref=main" \
-            | jq -r --arg component "$COMPONENT" '.[$component]')
+            | jq -r --arg key "$MANIFEST_KEY" '.[$key]')
           if [ "$version_on_main" != "$VERSION" ]; then
             echo "main is on $version_on_main, so latest stays where it is."
             exit 0
