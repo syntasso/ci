@@ -98,6 +98,13 @@ on:
           run past the limit fails and alerts. Later runs only warn.
         type: number
         default: 24
+      exclude-paths:
+        description: >-
+          Optional. Folders inside path that are another component, one per line, e.g.
+          ske-portal-controller/portal-patch/. PRs that only change these folders are left out.
+          Use the same folders as exclude-paths in experiment-release-pr.yaml.
+        type: string
+        default: ''
 
 jobs:
   notes:
@@ -237,6 +244,7 @@ jobs:
           TAG: ${{ steps.release.outputs.tag }}
           PREVIOUS_TAG: ${{ steps.release.outputs.previous-tag }}
           FOLDER: ${{ inputs.path }}
+          EXCLUDE_PATHS: ${{ inputs.exclude-paths }}
           BOT_AUTHORS: ${{ inputs.bot-authors }}
           CHART_VERSION: ${{ steps.chart.outputs.version }}
           CHART_NAME: ${{ inputs.chart-name }}
@@ -258,10 +266,16 @@ jobs:
             awk 'NR == 1 { print "* " $0; next } { print "  " $0 }' <<< "$1"
           }
 
+          # A commit that only changes an excluded folder belongs to another component.
+          pathspecs=("$FOLDER")
+          while read -r excluded_path; do
+            pathspecs+=(":(exclude)$excluded_path")
+          done < <(sed '/^[[:space:]]*$/d' <<< "$EXCLUDE_PATHS")
+
           if [ -n "$PREVIOUS_TAG" ]; then
-            commits=$(git log --format=%H "$PREVIOUS_TAG..$TAG" -- "$FOLDER")
+            commits=$(git log --format=%H "$PREVIOUS_TAG..$TAG" -- "${pathspecs[@]}")
           else
-            commits=$(git log --format=%H "$TAG" -- "$FOLDER")
+            commits=$(git log --format=%H "$TAG" -- "${pathspecs[@]}")
           fi
 
           : > fixes.md
