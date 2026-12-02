@@ -31,6 +31,14 @@ on:
         description: PR authors that count as bots, one per line. GitHub App bots always count.
         type: string
         default: syntassodev
+      exclude-paths:
+        description: >-
+          Optional. Folders inside path that are another component, one per line, e.g.
+          ske-portal-controller/portal-patch. A commit that only changes these folders does not
+          count. Put the same folders in the package's exclude-paths in release-please-config.json,
+          so release-please leaves those commits out too.
+        type: string
+        default: ''
 
 jobs:
   release-pr:
@@ -59,7 +67,14 @@ jobs:
         id: version
         env:
           BOT_AUTHORS: ${{ inputs.bot-authors }}
+          EXCLUDE_PATHS: ${{ inputs.exclude-paths }}
         run: |
+          # A commit that only changes an excluded folder belongs to another component.
+          pathspecs=("$PACKAGE_PATH")
+          while read -r excluded_path; do
+            pathspecs+=(":(exclude)$excluded_path")
+          done < <(sed '/^[[:space:]]*$/d' <<< "$EXCLUDE_PATHS")
+
           last_version=$(jq -r --arg path "$PACKAGE_PATH" '.[$path] // empty' .release-please-manifest.json)
           last_tag="$COMPONENT-v$last_version"
           if [ -z "$last_version" ] || ! git rev-parse -q --verify "refs/tags/$last_tag" > /dev/null; then
@@ -70,7 +85,7 @@ jobs:
           # The same rules as the release notes: a commit with no PR is a base image bump, and
           # a PR from a bot author is a dependency update. Anything else is from a person.
           has_feat_or_fix_from_a_person=false
-          for sha in $(git log --format=%H "$last_tag..HEAD" -- "$PACKAGE_PATH"); do
+          for sha in $(git log --format=%H "$last_tag..HEAD" -- "${pathspecs[@]}"); do
             pr=$(gh api "repos/$GITHUB_REPOSITORY/commits/$sha/pulls" --jq '[.[] | select(.merged_at != null)][0] // empty')
             if [ -z "$pr" ]; then
               echo "$(git log -1 --format='%h %s' "$sha"): no PR, so a bot change"
