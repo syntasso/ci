@@ -192,11 +192,18 @@ jobs:
 
           # Walk the chart releases from newest to oldest. The chart we want is the oldest one
           # that ships this version or a newer one.
+          #
+          # Each gh api result goes into a variable before it is used. If gh api fails (for
+          # example, on a rate limit) the assignment fails and the step stops. Inside a for list
+          # or a pipe, bash -e does not see the failure, and GitHub's error message would be read
+          # as chart tags and chart versions.
           chart_version=""
-          for chart_tag in $(gh api --paginate "repos/$CHART_REPO/git/matching-refs/tags/$CHART_TAG_PREFIX" \
-              --jq '.[].ref | sub("^refs/tags/"; "")' | sort -V -r); do
-            shipped=$(gh api -H "Accept: application/vnd.github.raw" \
-              "repos/$CHART_REPO/contents/$CHART_VALUES_FILE?ref=$chart_tag" | yq "$CHART_VERSION_KEY")
+          chart_tags=$(gh api --paginate "repos/$CHART_REPO/git/matching-refs/tags/$CHART_TAG_PREFIX" \
+            --jq '.[].ref | sub("^refs/tags/"; "")')
+          for chart_tag in $(echo "$chart_tags" | sort -V -r); do
+            chart_values=$(gh api -H "Accept: application/vnd.github.raw" \
+              "repos/$CHART_REPO/contents/$CHART_VALUES_FILE?ref=$chart_tag")
+            shipped=$(echo "$chart_values" | yq "$CHART_VERSION_KEY")
             shipped="${shipped#v}"
             if version_is_older "$shipped" "$VERSION"; then
               break
@@ -231,6 +238,7 @@ jobs:
               exit 0
             fi
 
+            echo "timed-out=true" >> "$GITHUB_OUTPUT"
             echo "::error::$summary. Check the chart release in $CHART_REPO."
             exit 1
           fi
@@ -532,7 +540,7 @@ jobs:
         env:
           WEBHOOK: ${{ secrets.EXPERIMENT_RELEASES_SLACK_WEBHOOK_URL }}
           VERSION: ${{ steps.release.outputs.version }}
-          CHART_TIMED_OUT: ${{ steps.chart.outcome == 'failure' }}
+          CHART_TIMED_OUT: ${{ steps.chart.outputs.timed-out == 'true' }}
           CHART_SUMMARY: ${{ steps.chart.outputs.summary }}
           CHART_REPO: ${{ inputs.chart-repo }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
