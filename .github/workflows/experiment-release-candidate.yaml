@@ -6,6 +6,10 @@ name: Experiment - Release candidate
 # candidate-<PR head commit>, and scans it with Snyk and Trivy. If a scan fails, this check fails.
 # experiment-release-publish.yaml later gives this exact image its release tag.
 #
+# When the caller passes scripts_ref, it also checks the candidate for CA roots that Wolfi has
+# removed, and uploads the result as the ca-trust-store-<component> artifact. That check is
+# record only: it never fails this check.
+#
 # Call it with `secrets: inherit`. It uses GHCR_TOKEN, SNYK_TOKEN and
 # EXPERIMENT_RELEASES_SLACK_WEBHOOK_URL.
 
@@ -34,6 +38,13 @@ on:
         default: ''
       trivyignores:
         description: Optional. The Trivy ignore file, relative to the repo root, e.g. .trivyignore.yaml
+        type: string
+        default: ''
+      scripts_ref:
+        description: >-
+          Optional. The ref of syntasso/ci to check out scripts from: pass the same SHA as your
+          uses: line. When set, the candidate's CA trust store is checked too. Leave it out to
+          skip that check.
         type: string
         default: ''
 
@@ -159,6 +170,37 @@ jobs:
           severity: HIGH,CRITICAL
           exit-code: '1'
           trivyignores: ${{ inputs.trivyignores }}
+
+      # Record only. Scanners can't see a CA root that Wolfi has removed, because removing a root
+      # rarely comes with a CVE. Every step here has continue-on-error, so it can never block a
+      # release: the result is uploaded for tools that read it.
+      - name: Check out the syntasso/ci scripts
+        if: always() && inputs.scripts_ref != '' && steps.candidate.outputs.digest != ''
+        continue-on-error: true
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: syntasso/ci
+          # github.workflow_sha resolves to the CALLING workflow's SHA inside a reusable
+          # workflow, so the caller passes the ref it pinned.
+          ref: ${{ inputs.scripts_ref }}
+          path: .ci-scripts
+
+      - name: Check the candidate's CA trust store
+        if: always() && inputs.scripts_ref != '' && steps.candidate.outputs.digest != ''
+        continue-on-error: true
+        env:
+          CA_TRUST_STORE_RESULTS_FILE: ca-trust-store.json
+          IMAGE: ${{ inputs.image }}@${{ steps.candidate.outputs.digest }}
+        run: bash .ci-scripts/scripts/check-ca-trust-store.sh "$IMAGE"
+
+      - name: Upload the CA trust store result
+        if: always() && inputs.scripts_ref != '' && steps.candidate.outputs.digest != ''
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ca-trust-store-${{ inputs.component }}
+          path: ca-trust-store.json
+          if-no-files-found: warn
 
       # Quiet when the candidate passes. Only tell people when the release is blocked.
       - name: Tell the experiment channel the release is blocked
