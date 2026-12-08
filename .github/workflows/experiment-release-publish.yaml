@@ -18,9 +18,15 @@ on:
   workflow_call:
     inputs:
       component:
-        description: The release-please component, e.g. ske-portal-controller. Also its key in .release-please-manifest.json.
+        description: The release-please component, e.g. ske-portal-controller
         type: string
         required: true
+      path:
+        description: >-
+          Optional. The release-please package path, which is its key in .release-please-manifest.json,
+          e.g. ske-portal-controller/portal-patch. Defaults to the component.
+        type: string
+        default: ''
       image:
         description: The image name without a tag, e.g. ghcr.io/syntasso/ske-portal-controller
         type: string
@@ -79,7 +85,7 @@ jobs:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -121,7 +127,7 @@ jobs:
         with:
           ref: ${{ inputs.tag }}
           path: source
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         if: inputs.go-version != ''
         with:
           go-version: ${{ inputs.go-version }}
@@ -173,10 +179,11 @@ jobs:
         env:
           VERSION: ${{ steps.candidate.outputs.version }}
           DIGEST: ${{ steps.candidate.outputs.digest }}
+          MANIFEST_KEY: ${{ inputs.path || inputs.component }}
         run: |
           version_on_main=$(gh api -H "Accept: application/vnd.github.raw" \
             "repos/$GITHUB_REPOSITORY/contents/.release-please-manifest.json?ref=main" \
-            | jq -r --arg component "$COMPONENT" '.[$component]')
+            | jq -r --arg key "$MANIFEST_KEY" '.[$key]')
           if [ "$version_on_main" != "$VERSION" ]; then
             echo "main is on $version_on_main, so latest stays where it is."
             exit 0
@@ -195,13 +202,13 @@ jobs:
 
       - name: Log in to AWS with the role
         if: inputs.aws-role-arn != ''
-        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           aws-region: eu-west-2
           role-to-assume: ${{ inputs.aws-role-arn }}
       - name: Log in to AWS with access keys
         if: inputs.aws-role-arn == ''
-        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           aws-region: eu-west-2
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID || secrets.AWS_ACCESS_KEY_ID_FOR_RELEASES }}
@@ -227,6 +234,9 @@ jobs:
           gh release upload "$TAG" "${files[@]}" --repo "$GITHUB_REPOSITORY" --clobber
 
       - name: Tell the experiment channel the release is out
+        # The release is published by now. A problem here must not fail the job, or the
+        # Helm chart update after it is skipped.
+        continue-on-error: true
         env:
           WEBHOOK: ${{ secrets.EXPERIMENT_RELEASES_SLACK_WEBHOOK_URL }}
           VERSION: ${{ steps.candidate.outputs.version }}
@@ -241,9 +251,11 @@ jobs:
             | sed -E 's/\[([^]]+)\]\(([^)]+)\)/<\2|\1>/g' || true)
 
           # How long since the newest PR in this release merged.
+          # A number can be an issue, not a PR (e.g. "refs #1996" in a commit message), so
+          # gh pr view can fail. Skip those.
           newest_pr="" newest_merged_at=0
           for number in $(jq -r .body <<< "$release" | grep -oE '\[#[0-9]+\]' | tr -d '[]#' | sort -u); do
-            merged_at=$(gh pr view "$number" --repo "$GITHUB_REPOSITORY" --json mergedAt --jq '.mergedAt // empty')
+            merged_at=$(gh pr view "$number" --repo "$GITHUB_REPOSITORY" --json mergedAt --jq '.mergedAt // empty' 2>/dev/null || true)
             if [ -n "$merged_at" ] && [ "$(date -d "$merged_at" +%s)" -gt "$newest_merged_at" ]; then
               newest_pr="$number"
               newest_merged_at=$(date -d "$merged_at" +%s)

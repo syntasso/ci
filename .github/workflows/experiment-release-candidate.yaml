@@ -3,8 +3,12 @@ name: Experiment - Release candidate
 # Part of the automated releases experiment (syntasso/enterprise-kratix#1640).
 #
 # Runs on a component's release-please PR. Builds the image once, pushes it as
-# candidate-<PR head commit>, and scans it with Snyk. If the scan fails, this check fails.
+# candidate-<PR head commit>, and scans it with Snyk and Trivy. If a scan fails, this check fails.
 # experiment-release-publish.yaml later gives this exact image its release tag.
+#
+# When the caller passes scripts_ref, it also checks the candidate for CA roots that Wolfi has
+# removed, and uploads the result as the ca-trust-store-<component> artifact. That check is
+# record only: it never fails this check.
 #
 # Call it with `secrets: inherit`. It uses GHCR_TOKEN, SNYK_TOKEN and
 # EXPERIMENT_RELEASES_SLACK_WEBHOOK_URL.
@@ -30,6 +34,17 @@ on:
         required: true
       build-contexts:
         description: Extra named build contexts, one name=path per line
+        type: string
+        default: ''
+      trivyignores:
+        description: Optional. The Trivy ignore file, relative to the repo root, e.g. .trivyignore.yaml
+        type: string
+        default: ''
+      scripts_ref:
+        description: >-
+          Optional. The ref of syntasso/ci to check out scripts from: pass the same SHA as your
+          uses: line. When set, the candidate's CA trust store is checked too. Leave it out to
+          skip that check.
         type: string
         default: ''
 
@@ -61,7 +76,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
           submodules: recursive
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -123,6 +138,70 @@ jobs:
           image: ${{ inputs.image }}@${{ steps.candidate.outputs.digest }}
           args: --platform=linux/arm64 --severity-threshold=high --policy-path=.snyk --username=syntassodev --password=${{ secrets.GHCR_TOKEN }}
 
+      # always(): run Trivy even when Snyk fails, so both scanners report on every candidate.
+      - name: Trivy scan linux/amd64
+        id: trivy-amd64
+        if: always() && steps.candidate.outputs.digest != ''
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_USERNAME: syntassodev
+          TRIVY_PASSWORD: ${{ secrets.GHCR_TOKEN }}
+          TRIVY_PLATFORM: linux/amd64
+        with:
+          image-ref: ${{ inputs.image }}@${{ steps.candidate.outputs.digest }}
+          version: v0.76.1
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          exit-code: '1'
+          trivyignores: ${{ inputs.trivyignores }}
+
+      - name: Trivy scan linux/arm64
+        id: trivy-arm64
+        if: always() && steps.candidate.outputs.digest != ''
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_USERNAME: syntassodev
+          TRIVY_PASSWORD: ${{ secrets.GHCR_TOKEN }}
+          TRIVY_PLATFORM: linux/arm64
+        with:
+          image-ref: ${{ inputs.image }}@${{ steps.candidate.outputs.digest }}
+          version: v0.76.1
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          exit-code: '1'
+          trivyignores: ${{ inputs.trivyignores }}
+
+      # Record only. Scanners can't see a CA root that Wolfi has removed, because removing a root
+      # rarely comes with a CVE. Every step here has continue-on-error, so it can never block a
+      # release: the result is uploaded for tools that read it.
+      - name: Check out the syntasso/ci scripts
+        if: always() && inputs.scripts_ref != '' && steps.candidate.outputs.digest != ''
+        continue-on-error: true
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: syntasso/ci
+          # github.workflow_sha resolves to the CALLING workflow's SHA inside a reusable
+          # workflow, so the caller passes the ref it pinned.
+          ref: ${{ inputs.scripts_ref }}
+          path: .ci-scripts
+
+      - name: Check the candidate's CA trust store
+        if: always() && inputs.scripts_ref != '' && steps.candidate.outputs.digest != ''
+        continue-on-error: true
+        env:
+          CA_TRUST_STORE_RESULTS_FILE: ca-trust-store.json
+          IMAGE: ${{ inputs.image }}@${{ steps.candidate.outputs.digest }}
+        run: bash .ci-scripts/scripts/check-ca-trust-store.sh "$IMAGE"
+
+      - name: Upload the CA trust store result
+        if: always() && inputs.scripts_ref != '' && steps.candidate.outputs.digest != ''
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ca-trust-store-${{ inputs.component }}
+          path: ca-trust-store.json
+          if-no-files-found: warn
+
       # Quiet when the candidate passes. Only tell people when the release is blocked.
       - name: Tell the experiment channel the release is blocked
         if: failure()
@@ -132,13 +211,13 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_URL: ${{ github.event.pull_request.html_url }}
           PR_TITLE: ${{ github.event.pull_request.title }}
-          SCAN_FAILED: ${{ steps.scan-amd64.outcome == 'failure' || steps.scan-arm64.outcome == 'failure' }}
+          SCAN_FAILED: ${{ steps.scan-amd64.outcome == 'failure' || steps.scan-arm64.outcome == 'failure' || steps.trivy-amd64.outcome == 'failure' || steps.trivy-arm64.outcome == 'failure' }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           version="${PR_TITLE##* }"
           if [ "$SCAN_FAILED" = true ]; then
-            message=":octagonal_sign: *$COMPONENT v$version is blocked: Snyk found high severity vulnerabilities*
-          Release PR <$PR_URL|#$PR_NUMBER> can't merge. Fix it on \`main\`, or accept the CVEs in \`.snyk\` with a reason and an expiry date. <$RUN_URL|Scan results>"
+            message=":octagonal_sign: *$COMPONENT v$version is blocked: the image scan found high severity vulnerabilities*
+          Release PR <$PR_URL|#$PR_NUMBER> can't merge. Fix it on \`main\`, or accept the CVEs in \`.snyk\` or the Trivy ignore file with a reason and an expiry date. <$RUN_URL|Scan results>"
           else
             message=":octagonal_sign: *$COMPONENT v$version is blocked: the candidate build failed*
           Release PR <$PR_URL|#$PR_NUMBER> can't merge until it builds. <$RUN_URL|Build log>"

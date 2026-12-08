@@ -103,7 +103,7 @@ jobs:
         with:
           repository: syntasso/ci
       - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
       - name: Setup Common Environment
@@ -130,6 +130,9 @@ jobs:
           GH_TOKEN: ${{ secrets.GH_RELEASE_CREATOR_TOKEN }}
           DOCKER_PRUNE: "true"
         run: |
+          # Every pod in the kind cluster shares the runner's inotify limits; at the runner's default
+          # Backstage cannot watch its config file and exits with EMFILE.
+          sudo sysctl -w fs.inotify.max_user_instances=512 fs.inotify.max_user_watches=524288
           # deleting unnecessary files to gain some hard disk space
           sudo rm -rf /usr/share/dotnet
           sudo rm -rf /opt/ghc
