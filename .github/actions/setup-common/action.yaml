@@ -97,13 +97,17 @@ runs:
         cd "$dir"
         go mod tidy
 
+    # Step outputs, not $GITHUB_ENV. An environment variable leaks into every later step, and
+    # Makefiles set these with `?=`, so the env value wins over each project's own version.
+    # That gave ske-platform-manager kratix's older controller-gen, which broke its build.
     - name: Prepare cache control variables
+      id: tool-versions
       shell: bash
       run: |
         cd "${{ inputs.tools_base_path }}"
-        echo "GO_VERSION=$(go env GOVERSION)" >> "$GITHUB_ENV"
-        echo "KUSTOMIZE_VERSION=$(grep -E '^KUSTOMIZE_VERSION[[:space:]]*\?=' Makefile | tail -n1 | awk '{print $3}')" >> "$GITHUB_ENV"
-        echo "CONTROLLER_TOOLS_VERSION=$(grep -E '^CONTROLLER_TOOLS_VERSION[[:space:]]*\?=' Makefile | tail -n1 | awk '{print $3}')" >> "$GITHUB_ENV"
+        echo "go=$(go env GOVERSION)" >> "$GITHUB_OUTPUT"
+        echo "kustomize=$(grep -E '^KUSTOMIZE_VERSION[[:space:]]*\?=' Makefile | tail -n1 | awk '{print $3}')" >> "$GITHUB_OUTPUT"
+        echo "controller-tools=$(grep -E '^CONTROLLER_TOOLS_VERSION[[:space:]]*\?=' Makefile | tail -n1 | awk '{print $3}')" >> "$GITHUB_OUTPUT"
 
     - name: Cache build tools
       uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -111,7 +115,7 @@ runs:
         path: |
           ${{ inputs.tools_base_path }}/bin/kustomize*
           ${{ inputs.tools_base_path }}/bin/controller-gen*
-        key: ${{ runner.os }}-kratix-tools-${{ env.GO_VERSION }}-${{ env.KUSTOMIZE_VERSION }}-${{ env.CONTROLLER_TOOLS_VERSION }}
+        key: ${{ runner.os }}-kratix-tools-${{ steps.tool-versions.outputs.go }}-${{ steps.tool-versions.outputs.kustomize }}-${{ steps.tool-versions.outputs.controller-tools }}
 
     - name: Install build tools
       shell: bash
