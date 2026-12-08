@@ -130,6 +130,10 @@ jobs:
           git config user.name "syntassodev"
           git config user.email "kratix@syntasso.io"
           pushd read-only-kratix
+            # The checkout above is shallow, so it only has kratix main's tip. If
+            # another kratix commit landed while the tests ran, the tested commit
+            # isn't there, so fetch it by SHA first.
+            git fetch --depth=1 origin "${KRATIX_COMMIT_SHA}"
             git checkout "${KRATIX_COMMIT_SHA}"
           popd
           if [ -z "$(git status --porcelain)" ]; then
