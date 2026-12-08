@@ -20,92 +20,11 @@ permissions:
   contents: write
   checks: read
   statuses: read
-  # gh pr checks reads each check's workflow run. In a private repo that
-  # needs actions: read, or the scheduled retry skips every aged PR.
+  # Reading each check's workflow run needs actions: read in a private repo.
   # Callers must grant it too: this block can only narrow theirs.
   actions: read
 
 jobs:
-  # Scheduled run: find open Dependabot github-actions PRs that have aged
-  # past the minimum wait period and merge them if CI is green.
-  retry-aged-prs:
-    if: github.event_name == 'schedule'
-    runs-on: ubuntu-latest
-    steps:
-      - name: Auto-merge aged github-actions PRs
-        env:
-          GH_TOKEN: ${{ secrets.gh_action_trigger_token }}
-        run: |
-          MIN_AGE_DAYS=5
-          NOW=$(date +%s)
-
-          prs=$(gh pr list \
-            --repo ${{ github.repository }} \
-            --app dependabot \
-            --label "actions-age-wait" \
-            --state open \
-            --json number,title,headRefOid,labels \
-            --jq '.[] | select([.labels[].name] | index("requires-human-review") | not)')
-
-          echo "$prs" | jq -c '.' | while read -r pr; do
-            NUMBER=$(echo "$pr" | jq -r '.number')
-            TITLE=$(echo "$pr" | jq -r '.title')
-            HEAD_SHA=$(echo "$pr" | jq -r '.headRefOid')
-
-            # Age from the head commit being merged, not the PR's original creation —
-            # a synchronize push with a new action SHA must restart the cooling-off wait.
-            COMMIT_DATE=$(gh api "repos/${{ github.repository }}/commits/$HEAD_SHA" --jq '.commit.committer.date')
-            COMMIT_TS=$(date -d "$COMMIT_DATE" +%s)
-            PR_AGE_DAYS=$(( (NOW - COMMIT_TS) / 86400 ))
-            echo "PR #$NUMBER: age=${PR_AGE_DAYS}d (min=${MIN_AGE_DAYS}d) — $TITLE"
-
-            if [[ "$PR_AGE_DAYS" -lt "$MIN_AGE_DAYS" ]]; then
-              echo "  → Still too young, skipping"
-              continue
-            fi
-
-            # Check CI status (exclude the auto-merge check itself)
-            # Reusable-workflow jobs report a composite check name
-            # ("<caller job> / auto-merge"), not bare "auto-merge" — match both.
-            # Still skip if gh can't read the checks, but log why. Hiding this
-            # error made a permissions failure look like red CI.
-            if ! CI_STATUS=$(gh pr checks "$NUMBER" --repo ${{ github.repository }} --json name,state --jq '[.[] | select(.name != "auto-merge" and (.name | endswith("/ auto-merge") | not)) | select(.state != "SUCCESS" and .state != "SKIPPED")] | length' 2>"$RUNNER_TEMP/checks.err"); then
-              echo "  → Could not read CI checks, skipping: $(cat "$RUNNER_TEMP/checks.err")"
-              continue
-            fi
-            if [[ "$CI_STATUS" != "0" ]]; then
-              echo "  → CI not fully green, skipping"
-              continue
-            fi
-
-            echo "  → Merging PR #$NUMBER"
-            # Pin to the exact commit that passed the age and CI checks above —
-            # a synchronize landing in between must not let a fresh, unvetted
-            # commit ride through on the old checks.
-            #
-            # Retry a few times: "Base branch was modified" is a transient
-            # GitHub API race (another PR merging to main around the same
-            # time), not a sign the head commit is stale. A real head-SHA
-            # mismatch fails --match-head-commit every time, so it still
-            # falls through after the retries.
-            MERGED=false
-            for attempt in 1 2 3; do
-              if gh pr merge "$NUMBER" \
-                --repo ${{ github.repository }} \
-                --squash \
-                --delete-branch \
-                --match-head-commit "$HEAD_SHA"; then
-                MERGED=true
-                break
-              fi
-              echo "  → Merge attempt $attempt failed, retrying in 10s"
-              sleep 10
-            done
-            if [[ "$MERGED" != "true" ]]; then
-              echo "  → Merge failed after 3 attempts (might need workflow scope, or head moved)"
-            fi
-          done
-
   auto-merge:
     runs-on: ubuntu-latest
     # pull_request_target is blocked by default in public repositories, so callers move to pull_request.
@@ -138,7 +57,6 @@ jobs:
           NEW_VERSION: ${{ steps.metadata.outputs.new-version }}
           DEPENDENCY_NAMES: ${{ steps.metadata.outputs.dependency-names }}
           PACKAGE_ECOSYSTEM: ${{ steps.metadata.outputs.package-ecosystem }}
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: bash .ci-scripts/scripts/dependabot-eligible.sh
 
       - name: Label ineligible PR
@@ -146,40 +64,15 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.repo_token }}
         run: |
-          LABEL="${{ steps.eligible.outputs.label }}"
-          if [[ -z "$LABEL" ]]; then
-            LABEL="requires-human-review"
-          fi
-
-          if [[ "$LABEL" == "actions-age-wait" ]]; then
-            gh api repos/${{ github.repository }}/labels \
-              -f name="actions-age-wait" \
-              -f color="fbca04" \
-              -f description="GitHub Actions bump waiting for 5-day supply chain safety period" \
-              2>/dev/null || true
-          else
-            gh api repos/${{ github.repository }}/labels \
-              -f name="requires-human-review" \
-              -f color="e11d48" \
-              -f description="Dependency bump blocked from auto-merge — needs human review" \
-              2>/dev/null || true
-          fi
-
-          # A PR moving from age-wait to requires-human-review must drop the
-          # now-stale age-wait label, so the scheduled job's label query
-          # can't pick it back up. The reverse must NOT happen: a human may
-          # have deliberately added requires-human-review, and a later
-          # synchronize re-running this as an age-wait case must not clear it.
-          if [[ "$LABEL" == "requires-human-review" ]]; then
-            gh pr edit ${{ github.event.pull_request.number }} \
-              --repo ${{ github.repository }} \
-              --remove-label "actions-age-wait" \
-              2>/dev/null || true
-          fi
+          gh api repos/${{ github.repository }}/labels \
+            -f name="requires-human-review" \
+            -f color="e11d48" \
+            -f description="Dependency bump blocked from auto-merge — needs human review" \
+            2>/dev/null || true
 
           gh pr edit ${{ github.event.pull_request.number }} \
             --repo ${{ github.repository }} \
-            --add-label "$LABEL"
+            --add-label "requires-human-review"
 
       - name: Wait for CI checks
         if: steps.eligible.outputs.result == 'true'

@@ -162,76 +162,25 @@ run_eligible "headlamp dep" false "" \
 	DEPENDENCY_NAMES=headlamp-plugin \
 	PACKAGE_ECOSYSTEM=npm
 
-# fetch-metadata emits "github_actions" (underscore) — verified live on
-# enterprise-kratix#1401. The hyphen form is what dependabot.yml config uses;
-# the script normalises so both trigger the age gate.
-
-# github-actions patch, commit date API returns empty (race condition) — must age-gate
-run_eligible "github-actions: commit API empty → age-gate" false "actions-age-wait" \
+# fetch-metadata emits "github_actions" (underscore), while dependabot.yml uses
+# "github-actions" (hyphen). GitHub Actions bumps have no extra wait here:
+# Dependabot's cooldown delays the PR before it is opened.
+run_eligible "github-actions patch (underscore form) → eligible" true "" \
 	UPDATE_TYPE=version-update:semver-patch \
 	PREV_VERSION=4.2.0 \
 	NEW_VERSION=4.3.0 \
 	DEPENDENCY_NAMES=docker/setup-buildx-action \
-	PACKAGE_ECOSYSTEM=github_actions \
-	GH_MOCK_DATE=""
+	PACKAGE_ECOSYSTEM=github_actions
 
-# hyphen form (dependabot.yml spelling) must also age-gate via normalisation
-run_eligible "github-actions: hyphen ecosystem form → age-gate" false "actions-age-wait" \
-	UPDATE_TYPE=version-update:semver-patch \
+run_eligible "github-actions minor (hyphen form) → eligible" true "" \
+	UPDATE_TYPE=version-update:semver-minor \
 	PREV_VERSION=4.2.0 \
 	NEW_VERSION=4.3.0 \
 	DEPENDENCY_NAMES=docker/setup-buildx-action \
-	PACKAGE_ECOSYSTEM=github-actions \
-	GH_MOCK_DATE=""
+	PACKAGE_ECOSYSTEM=github-actions
 
-# github-actions patch, 0 days old — must age-gate
-NOW=$(date +%s)
-ZERO_DAYS_AGO=$(date -d "@$NOW" --iso-8601=seconds 2>/dev/null || date -r "$NOW" "+%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || echo "")
-if [[ -n "$ZERO_DAYS_AGO" ]]; then
-	run_eligible "github-actions: 0 days old → age-gate" false "actions-age-wait" \
-		UPDATE_TYPE=version-update:semver-patch \
-		PREV_VERSION=4.2.0 \
-		NEW_VERSION=4.3.0 \
-		DEPENDENCY_NAMES=docker/setup-buildx-action \
-		PACKAGE_ECOSYSTEM=github_actions \
-		GH_MOCK_DATE="$ZERO_DAYS_AGO"
-else
-	echo "SKIP [github-actions: 0 days old → age-gate]: date command not portable on this OS"
-	SKIP=$((SKIP + 1))
-fi
-
-# github-actions patch, 4 days old — must still age-gate
-FOUR_DAYS_AGO=$(date -d "4 days ago" --iso-8601=seconds 2>/dev/null || date -v-4d "+%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || echo "")
-if [[ -n "$FOUR_DAYS_AGO" ]]; then
-	run_eligible "github-actions: 4 days old → age-gate" false "actions-age-wait" \
-		UPDATE_TYPE=version-update:semver-patch \
-		PREV_VERSION=4.2.0 \
-		NEW_VERSION=4.3.0 \
-		DEPENDENCY_NAMES=docker/setup-buildx-action \
-		PACKAGE_ECOSYSTEM=github_actions \
-		GH_MOCK_DATE="$FOUR_DAYS_AGO"
-else
-	echo "SKIP [github-actions: 4 days old → age-gate]: date command not portable on this OS"
-	SKIP=$((SKIP + 1))
-fi
-
-# github-actions patch, 5 days old — should auto-merge
-FIVE_DAYS_AGO=$(date -d "5 days ago" --iso-8601=seconds 2>/dev/null || date -v-5d "+%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || echo "")
-if [[ -n "$FIVE_DAYS_AGO" ]]; then
-	run_eligible "github-actions: 5 days old → eligible" true "" \
-		UPDATE_TYPE=version-update:semver-patch \
-		PREV_VERSION=4.2.0 \
-		NEW_VERSION=4.3.0 \
-		DEPENDENCY_NAMES=docker/setup-buildx-action \
-		PACKAGE_ECOSYSTEM=github_actions \
-		GH_MOCK_DATE="$FIVE_DAYS_AGO"
-else
-	echo "SKIP [github-actions: 5 days old → eligible]: date command not portable on this OS"
-	SKIP=$((SKIP + 1))
-fi
-
-# github-actions major bump — blocked before reaching age gate
-run_eligible "github-actions: major → blocked before age gate" false "" \
+# github-actions major bump — still needs a human
+run_eligible "github-actions: major → requires human review" false "" \
 	UPDATE_TYPE=version-update:semver-major \
 	PREV_VERSION=3.0.0 \
 	NEW_VERSION=4.0.0 \
