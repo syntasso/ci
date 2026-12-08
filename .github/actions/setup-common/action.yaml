@@ -78,6 +78,7 @@ runs:
       run: echo 'GOPROXY=https://proxy.golang.org|direct' >> "$GITHUB_ENV"
 
     - name: Install Go
+      id: setup-go
       uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
       with:
         go-version: 1.27
@@ -97,25 +98,16 @@ runs:
         cd "$dir"
         go mod tidy
 
-    # Step outputs, not $GITHUB_ENV. An environment variable leaks into every later step, and
-    # Makefiles set these with `?=`, so the env value wins over each project's own version.
-    # That gave ske-platform-manager kratix's older controller-gen, which broke its build.
-    - name: Prepare cache control variables
-      id: tool-versions
-      shell: bash
-      run: |
-        cd "${{ inputs.tools_base_path }}"
-        echo "go=$(go env GOVERSION)" >> "$GITHUB_OUTPUT"
-        echo "kustomize=$(grep -E '^KUSTOMIZE_VERSION[[:space:]]*\?=' Makefile | tail -n1 | awk '{print $3}')" >> "$GITHUB_OUTPUT"
-        echo "controller-tools=$(grep -E '^CONTROLLER_TOOLS_VERSION[[:space:]]*\?=' Makefile | tail -n1 | awk '{print $3}')" >> "$GITHUB_OUTPUT"
-
+    # The tool versions live in the Makefile, so its hash is the cache key. Don't copy the
+    # versions into $GITHUB_ENV: Makefiles set them with `?=`, so an env value overrides every
+    # later project's own version (that gave ske-platform-manager an old controller-gen).
     - name: Cache build tools
       uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       with:
         path: |
           ${{ inputs.tools_base_path }}/bin/kustomize*
           ${{ inputs.tools_base_path }}/bin/controller-gen*
-        key: ${{ runner.os }}-kratix-tools-${{ steps.tool-versions.outputs.go }}-${{ steps.tool-versions.outputs.kustomize }}-${{ steps.tool-versions.outputs.controller-tools }}
+        key: ${{ runner.os }}-kratix-tools-${{ steps.setup-go.outputs.go-version }}-${{ hashFiles(format('{0}/Makefile', inputs.tools_base_path)) }}
 
     - name: Install build tools
       shell: bash
