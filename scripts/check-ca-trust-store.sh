@@ -17,11 +17,16 @@
 # JSON, for tools that read the results. Writing it needs jq:
 #
 #   {"wolfi_image": "...", "checked_at": "...", "images": [
-#     {"image": "...", "status": "ok" | "removed_roots",
-#      "removed_roots": [{"subject": "CN=...", "sha256": "AB:CD:..."}]}]}
+#     {"image": "...", "status": "ok" | "removed_roots" | "error",
+#      "removed_roots": [{"subject": "CN=...", "sha256": "AB:CD:..."}],
+#      "error": "..."}]}
 #
-# Exits 1 if any image trusts a removed root. Callers that only want to record
-# the result use continue-on-error.
+# "error" means the image could not be checked, e.g. because it or the Wolfi image
+# could not be pulled. The file is still written then, so one download problem does
+# not hide every other result. "error" is only set when the status is "error".
+#
+# Exits 1 if any image trusts a removed root or could not be checked. Callers that
+# only want to record the result use continue-on-error.
 
 set -euo pipefail
 
@@ -39,18 +44,22 @@ trap 'rm -rf "$work_dir"' EXIT
 results_lines="$work_dir/results.jsonl"
 touch "$results_lines"
 
-# Prints the CA bundle from the image.
+# Prints the CA bundle from the image. Returns 1 if the image can't be read.
+# Callers run it in an if, where set -e does not apply, so every step checks itself.
 read_ca_bundle() {
   local image=$1 container
 
-  docker pull --quiet --platform linux/amd64 "$image" >/dev/null
+  docker pull --quiet --platform linux/amd64 "$image" >/dev/null || return 1
 
   # docker create needs a command, and many of our images have none. The
   # container is never started, so any command will do.
-  container=$(docker create --platform linux/amd64 "$image" unused)
+  container=$(docker create --platform linux/amd64 "$image" unused) || return 1
 
   # -L follows the bundle if it is a symlink. docker cp writes a tar archive to stdout.
-  docker cp -L "$container:$CA_BUNDLE" - | tar -xO
+  if ! docker cp -L "$container:$CA_BUNDLE" - | tar -xO; then
+    docker rm "$container" >/dev/null || true
+    return 1
+  fi
 
   docker rm "$container" >/dev/null
 }
@@ -78,8 +87,9 @@ certificate_as_json() {
 }
 
 # Adds one image's result to the results file. Does nothing unless RESULTS_FILE is set.
+# error is the reason the image could not be checked, only for the "error" status.
 record_result() {
-  local image=$1 status=$2 removed_roots=$3
+  local image=$1 status=$2 removed_roots=$3 error=${4:-}
 
   if [[ -z "$RESULTS_FILE" ]]; then
     return
@@ -88,6 +98,12 @@ record_result() {
   local removed_roots_json="[]"
   if [[ -n "$removed_roots" ]]; then
     removed_roots_json=$(while read -r root; do certificate_as_json "$root"; done <<< "$removed_roots" | jq -s .)
+  fi
+
+  if [[ "$status" == "error" ]]; then
+    jq -cn --arg image "$image" --arg status "$status" --arg error "$error" \
+      '{image: $image, status: $status, removed_roots: [], error: $error}' >> "$results_lines"
+    return
   fi
 
   jq -cn --arg image "$image" --arg status "$status" --argjson removed_roots "$removed_roots_json" \
@@ -104,26 +120,48 @@ write_results_file() {
     '{wolfi_image: $wolfi_image, checked_at: $checked_at, images: .}' "$results_lines" > "$RESULTS_FILE"
 }
 
+# Without the Wolfi roots no image can be checked. Records every image as an error, so
+# the results file still says which images were meant to be checked and why they weren't.
+give_up_on_every_image() {
+  local reason=$1 image
+
+  echo "$reason" >&2
+  for image in "${images[@]}"; do
+    record_result "$image" error "" "$reason"
+  done
+  write_results_file
+  exit 1
+}
+
 if [[ $# -eq 0 ]]; then
   echo "Usage: $(basename "$0") <image> [<image> ...]" >&2
   exit 1
 fi
 
+images=("$@")
+
 echo "Reading the CA bundle from $WOLFI_IMAGE"
-read_ca_bundle "$WOLFI_IMAGE" | certificates_one_per_line > "$work_dir/wolfi-roots"
+if ! read_ca_bundle "$WOLFI_IMAGE" | certificates_one_per_line > "$work_dir/wolfi-roots"; then
+  give_up_on_every_image "Could not read the CA bundle from $WOLFI_IMAGE"
+fi
 
 # An empty list would make every root in every image look removed.
 if [[ ! -s "$work_dir/wolfi-roots" ]]; then
-  echo "Found no certificates in the Wolfi CA bundle" >&2
-  exit 1
+  give_up_on_every_image "Found no certificates in the Wolfi CA bundle"
 fi
 
 found_removed_roots=false
+found_errors=false
 
-for image in "$@"; do
+for image in "${images[@]}"; do
   echo
   echo "Checking $image"
-  read_ca_bundle "$image" | certificates_one_per_line > "$work_dir/image-roots"
+  if ! read_ca_bundle "$image" | certificates_one_per_line > "$work_dir/image-roots"; then
+    found_errors=true
+    echo "  ERROR: could not read the CA bundle from this image"
+    record_result "$image" error "" "Could not read the CA bundle from $image"
+    continue
+  fi
 
   # comm -23 prints the lines that are only in the first file.
   removed_roots=$(comm -23 "$work_dir/image-roots" "$work_dir/wolfi-roots")
@@ -147,6 +185,11 @@ write_results_file
 echo
 if [[ "$found_removed_roots" == "true" ]]; then
   echo "Some images trust CA roots that Wolfi has removed. Rebuild them on the latest Wolfi base and release them." >&2
+fi
+if [[ "$found_errors" == "true" ]]; then
+  echo "Some images could not be checked. See the ERROR lines above." >&2
+fi
+if [[ "$found_removed_roots" == "true" || "$found_errors" == "true" ]]; then
   exit 1
 fi
 

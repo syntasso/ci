@@ -52,10 +52,19 @@ REMOVED_SUBJECT=$(awk '/BEGIN CERTIFICATE/ { count++ } count == 1 { print } /END
 
 # Mock docker. The container id it prints is the bundle directory to serve.
 # MOCK_WOLFI_BUNDLE picks the directory for the Wolfi image (default: wolfi).
+# Pulling an image named *broken* fails, and so does pulling Wolfi when MOCK_WOLFI_PULL_FAILS is set.
 cat >"$WORK_DIR/bin/docker" <<EOF
 #!/usr/bin/env bash
 case "\$1" in
-	pull | rm) exit 0 ;;
+	pull)
+		image="\${@: -1}"
+		case "\$image" in
+			*broken*) exit 1 ;;
+			*wolfi*) [[ -z "\${MOCK_WOLFI_PULL_FAILS:-}" ]] || exit 1 ;;
+		esac
+		exit 0
+		;;
+	rm) exit 0 ;;
 	create)
 		image="\$4"
 		case "\$image" in
@@ -124,6 +133,39 @@ if [[ $EXIT_CODE -eq 1 && "$OUTPUT" == *"Found no certificates in the Wolfi CA b
 	pass "$name"
 else
 	fail "$name" "exit $EXIT_CODE, output: $OUTPUT"
+fi
+
+name="a Wolfi image that can't be pulled records every image as an error"
+rm -f "$RESULTS"
+MOCK_WOLFI_PULL_FAILS=1 CA_TRUST_STORE_RESULTS_FILE="$RESULTS" run_check example/old:v1 example/new:v2
+statuses=$(jq -c '[.images[] | {image, status}]' "$RESULTS" 2>/dev/null)
+error=$(jq -r '.images[0].error' "$RESULTS" 2>/dev/null)
+if [[ $EXIT_CODE -eq 1 && "$statuses" == '[{"image":"example/old:v1","status":"error"},{"image":"example/new:v2","status":"error"}]' &&
+	"$error" == "Could not read the CA bundle from cgr.dev/chainguard/wolfi-base:latest" ]]; then
+	pass "$name"
+else
+	fail "$name" "exit $EXIT_CODE, statuses $statuses, error $error, output: $OUTPUT"
+fi
+
+name="an empty Wolfi bundle records every image as an error"
+rm -f "$RESULTS"
+MOCK_WOLFI_BUNDLE=empty CA_TRUST_STORE_RESULTS_FILE="$RESULTS" run_check example/new:v2
+statuses=$(jq -c '[.images[] | {image, status}]' "$RESULTS" 2>/dev/null)
+if [[ $EXIT_CODE -eq 1 && "$statuses" == '[{"image":"example/new:v2","status":"error"}]' ]]; then
+	pass "$name"
+else
+	fail "$name" "exit $EXIT_CODE, statuses $statuses"
+fi
+
+name="an image that can't be pulled is an error, and the others are still checked"
+rm -f "$RESULTS"
+CA_TRUST_STORE_RESULTS_FILE="$RESULTS" run_check example/broken:v1 example/new:v2
+statuses=$(jq -c '[.images[] | {image, status}]' "$RESULTS" 2>/dev/null)
+if [[ $EXIT_CODE -eq 1 && "$OUTPUT" == *"ERROR: could not read the CA bundle from this image"* &&
+	"$statuses" == '[{"image":"example/broken:v1","status":"error"},{"image":"example/new:v2","status":"ok"}]' ]]; then
+	pass "$name"
+else
+	fail "$name" "exit $EXIT_CODE, statuses $statuses, output: $OUTPUT"
 fi
 
 name="no images is a usage error"
