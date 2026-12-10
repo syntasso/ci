@@ -1,0 +1,100 @@
+name: RBAC change check
+
+# Comments on a PR that changes permission files (RBAC roles and bindings), so the change is
+# called out in the release notes and the permissions docs are updated. It never fails the PR.
+#
+# The comment is updated on each push, and deleted if the PR stops changing permissions.
+#
+# On PRs from forks the token cannot comment, so the result goes to the job summary instead.
+#
+# Example caller:
+#
+#   on:
+#     pull_request:
+#   jobs:
+#     rbac:
+#       permissions:
+#         contents: read
+#         pull-requests: write
+#       uses: syntasso/ci/.github/workflows/rbac-change-check.yaml@<REF>
+#       with:
+#         scripts_ref: <REF>
+#         watch: |
+#           ske-operator/config/rbac/ https://docs.kratix.io/ske/operations/security/component-permissions#ske-operator
+
+on:
+  workflow_call:
+    inputs:
+      watch:
+        description: 'One entry per line: "<path prefix> [docs URL]". A change to a file under a prefix is a permission change. The docs URL is where that component''s permissions are documented.'
+        type: string
+        required: true
+      scripts_ref:
+        description: 'Ref of syntasso/ci to check out scripts from. Pass the same ref as in the uses: line.'
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  # Callers must grant this too: this block can only narrow theirs.
+  pull-requests: write
+
+jobs:
+  check:
+    name: RBAC changes
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    # A failed API call must not mark the PR red: this check only informs.
+    continue-on-error: true
+    concurrency:
+      group: rbac-change-check-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    steps:
+      - name: Checkout ci repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: syntasso/ci
+          # github.workflow_sha resolves to the calling workflow's SHA inside a reusable
+          # workflow, so the caller passes the ref instead.
+          ref: ${{ inputs.scripts_ref }}
+          path: .ci-scripts
+
+      - name: List permission changes
+        id: changes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          WATCH: ${{ inputs.watch }}
+          FILES_JSON: ${{ runner.temp }}/files.json
+          COMMENT_FILE: ${{ runner.temp }}/comment.md
+        run: |
+          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files" --jq '.[]' | jq -s '.' > "$FILES_JSON"
+          bash .ci-scripts/scripts/rbac-change-comment.sh
+          if [ -s "$COMMENT_FILE" ]; then
+            cat "$COMMENT_FILE" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "This PR does not change permissions." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Update the PR comment
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          CHANGED: ${{ steps.changes.outputs.changed }}
+          COMMENT_FILE: ${{ runner.temp }}/comment.md
+        run: |
+          existing=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" \
+            --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- rbac-change-check -->"))) | .id')
+          existing=${existing%%$'\n'*}
+
+          if [ "$CHANGED" = "true" ]; then
+            if [ -n "$existing" ]; then
+              result=$(gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$existing" -F "body=@$COMMENT_FILE" 2>&1) && exit 0
+            else
+              result=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" -F "body=@$COMMENT_FILE" 2>&1) && exit 0
+            fi
+            echo "::warning title=This PR changes permissions::Could not comment on the PR (${result%%$'\n'*}). See the job summary for the changes."
+          elif [ -n "$existing" ]; then
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/issues/comments/$existing" \
+              || echo "::warning::Could not delete the earlier permissions comment."
+          fi
