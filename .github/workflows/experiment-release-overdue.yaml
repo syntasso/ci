@@ -6,6 +6,12 @@ name: Experiment - Release overdue
 # A failed run is the alert: the GitHub Slack app posts it to the failed jobs channel.
 # It only alerts. It never starts a release.
 #
+# The Slack message says whether there is anything to release. It counts the commits to the
+# component's folder since the last release whose type release-please releases (the types
+# shown in changelog-sections, usually feat and fix). None means there is nothing to release,
+# which is not a problem. For example, a component that only uses wolfi-base gets no
+# Chainguard bump while wolfi-base has no new digest, and that can last 3 or 4 days.
+#
 # Call it with `secrets: inherit`. It uses EXPERIMENT_RELEASES_SLACK_WEBHOOK_URL.
 
 on:
@@ -32,6 +38,18 @@ jobs:
       MAX_DAYS: ${{ inputs.max-days }}
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          fetch-tags: true
+          # Full history to count the commits since the last release. Only the config file
+          # is needed on disk, and no other file contents.
+          filter: blob:none
+          sparse-checkout: release-please-config.json
+          sparse-checkout-cone-mode: false
+
       - name: Check when the last release happened
         id: check
         run: |
@@ -58,6 +76,31 @@ jobs:
           summary="last release was $tag, ${age_days}d ${age_hours}h ago (limit ${MAX_DAYS}d). Release PR: $release_pr"
           echo "summary=$summary" >> "$GITHUB_OUTPUT"
 
+          path=$(jq -r --arg component "$COMPONENT" \
+            '.packages | to_entries[] | select((.value.component // .value."package-name") == $component) | .key' \
+            release-please-config.json)
+          if [ -z "$path" ]; then
+            echo "::error::Could not find $COMPONENT in release-please-config.json"
+            exit 1
+          fi
+          pathspec=("$path")
+          while read -r excluded; do
+            pathspec+=(":(exclude)$excluded")
+          done < <(jq -r --arg path "$path" '.packages[$path]."exclude-paths"[]?' release-please-config.json)
+          release_types=$(jq -r --arg path "$path" \
+            '(.packages[$path]."changelog-sections" // ."changelog-sections" // [{"type":"feat"},{"type":"fix"},{"type":"perf"},{"type":"revert"}]) | map(select(.hidden != true) | .type) | join("|")' \
+            release-please-config.json)
+          commits_since=$(git rev-list --count "$tag..HEAD" -- "${pathspec[@]}")
+          # A breaking change (type!) always releases, whatever its type.
+          releasable_since=$(git log --format=%s "$tag..HEAD" -- "${pathspec[@]}" \
+            | grep -cE "^(($release_types)(\(.*\))?!?|[a-z]+(\(.*\))?!): " || true)
+          echo "path=$path" >> "$GITHUB_OUTPUT"
+          echo "release_types=${release_types//|/, }" >> "$GITHUB_OUTPUT"
+          echo "commits_since=$commits_since" >> "$GITHUB_OUTPUT"
+          echo "releasable_since=$releasable_since" >> "$GITHUB_OUTPUT"
+          echo "release_pr=$release_pr" >> "$GITHUB_OUTPUT"
+          echo "$commits_since commits to $path since $tag, $releasable_since of them release ($release_types)"
+
           if [ "$age_seconds" -gt $(( MAX_DAYS * 86400 )) ]; then
             echo "::error::$COMPONENT release is overdue: $summary"
             exit 1
@@ -70,8 +113,27 @@ jobs:
         env:
           WEBHOOK: ${{ secrets.EXPERIMENT_RELEASES_SLACK_WEBHOOK_URL }}
           SUMMARY: ${{ steps.check.outputs.summary }}
+          COMPONENT_PATH: ${{ steps.check.outputs.path }}
+          RELEASE_TYPES: ${{ steps.check.outputs.release_types }}
+          COMMITS_SINCE: ${{ steps.check.outputs.commits_since }}
+          RELEASABLE_SINCE: ${{ steps.check.outputs.releasable_since }}
+          RELEASE_PR: ${{ steps.check.outputs.release_pr }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          message=":octagonal_sign: *$COMPONENT has not released for more than $MAX_DAYS days*
+          if [ "$COMMITS_SINCE" = "0" ]; then
+            message=":information_source: *$COMPONENT has not released for more than $MAX_DAYS days, but there is nothing to release*
+          ${SUMMARY^}. There are no commits to \`$COMPONENT_PATH\` since then. <$RUN_URL|Run log>"
+          elif [ "$RELEASABLE_SINCE" = "0" ]; then
+            message=":information_source: *$COMPONENT has not released for more than $MAX_DAYS days, but there is nothing to release*
+          ${SUMMARY^}. There are $COMMITS_SINCE commits to \`$COMPONENT_PATH\` since then, but none of them release (only $RELEASE_TYPES do). <$RUN_URL|Run log>"
+          elif [ "$RELEASE_PR" = "none open" ]; then
+            message=":octagonal_sign: *$COMPONENT has changes to release, but no release PR*
+          ${SUMMARY^}. There are $RELEASABLE_SINCE commits to \`$COMPONENT_PATH\` since then that release ($RELEASE_TYPES). Check the release-please run: it should have opened a release PR. <$RUN_URL|Run log>"
+          elif [ -n "$RELEASABLE_SINCE" ]; then
+            message=":octagonal_sign: *$COMPONENT has changes to release, but its release PR has not merged*
+          ${SUMMARY^}. There are $RELEASABLE_SINCE commits to \`$COMPONENT_PATH\` since then that release ($RELEASE_TYPES). Look at the release PR first: a failed check or the hold-release label is the usual cause. <$RUN_URL|Run log>"
+          else
+            message=":octagonal_sign: *$COMPONENT has not released for more than $MAX_DAYS days*
           ${SUMMARY^}. Look at the release PR first: a failed check there is the usual cause. <$RUN_URL|Run log>"
+          fi
           curl -sSf -X POST -H 'Content-type: application/json' --data "$(jq -n --arg text "$message" '{text: $text}')" "$WEBHOOK"
