@@ -73,7 +73,7 @@ while IFS= read -r file; do
 	# The API leaves patch out for files whose diff is too large.
 	patch=$(jq -r '.patch // empty' <<<"$file")
 
-	sections+=$'\n'"**\`$name\`** ($status)"$'\n'
+	sections+=$'\n'"🔑 **\`$name\`** ($status)"$'\n'
 	if [[ -n "$patch" ]]; then
 		# Keep the unchanged lines around each change, so the comment shows which rule changed.
 		total=$(wc -l <<<"$patch" | tr -d ' ')
@@ -94,16 +94,18 @@ fi
 
 {
 	echo "$MARKER"
-	echo "### This PR changes permissions"
+	echo "> [!WARNING]"
+	echo "> ### 🚨 Permissions changed 🚨"
+	echo "> Heads up! 👀 This PR changes what a component is allowed to do in the cluster."
 	printf '%s\n' "$sections"
-	echo "When this is released:"
+	echo "🧯 **Before this ships**"
 	echo
-	echo "- say what changed and why in the release notes"
+	echo "- 📝 Release notes: say what changed and why"
 	if [[ ${#docs[@]} -eq 0 ]]; then
-		echo "- update the permissions docs for this component, if it has any"
+		echo "- 📚 Docs: update the permissions docs for this component, if it has any"
 	else
 		for url in "${docs[@]}"; do
-			echo "- update $url"
+			echo "- 📚 Docs: update $url"
 		done
 	fi
 } >"$COMMENT_FILE"

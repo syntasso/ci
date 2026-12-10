@@ -72,11 +72,13 @@ run "$WATCH_DEFAULT" '[
 ]'
 expect_changed "role change" true
 expect_in_comment "role change" "<!-- rbac-change-check -->"
-expect_in_comment "role change" '**`ske-operator/config/rbac/role.yaml`** (modified)'
+expect_in_comment "role change" "> [!WARNING]"
+expect_in_comment "role change" "📝 Release notes: say what changed and why"
+expect_in_comment "role change" '🔑 **`ske-operator/config/rbac/role.yaml`** (modified)'
 expect_in_comment "role change" "+  - create"
 expect_in_comment "role change" "-  - watch"
 expect_in_comment "role change" "   - secrets"
-expect_in_comment "role change" "update https://docs.kratix.io/ske/operations/security/component-permissions#ske-operator"
+expect_in_comment "role change" "📚 Docs: update https://docs.kratix.io/ske/operations/security/component-permissions#ske-operator"
 expect_not_in_comment "role change" "#ske-health-agent"
 
 # ── a prefix with no docs URL gets the generic reminder ──────────────────────
@@ -85,7 +87,7 @@ run "$WATCH_DEFAULT" '[
   {"filename": "ske-platform-manager/config/rbac/attribution_role.yaml", "status": "added", "patch": "@@ -0,0 +1 @@\n+kind: ClusterRole"}
 ]'
 expect_changed "no docs URL" true
-expect_in_comment "no docs URL" "update the permissions docs for this component, if it has any"
+expect_in_comment "no docs URL" "📚 Docs: update the permissions docs for this component, if it has any"
 
 # ── two components, each docs link listed once ───────────────────────────────
 
