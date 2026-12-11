@@ -25,6 +25,12 @@ name: Experiment - Release notes PR
 on:
   workflow_call:
     inputs:
+      scripts_ref:
+        description: >-
+          Optional. The ref of syntasso/ci to check out scripts from: pass the same SHA as your
+          uses: line. When set, gh calls are tried again when GitHub's API returns a 5xx.
+        type: string
+        default: ''
       component:
         description: The release-please component, e.g. ske-portal-controller
         type: string
@@ -119,6 +125,24 @@ jobs:
       COMPONENT: ${{ inputs.component }}
       GH_TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN }}
     steps:
+      - name: Checkout ci scripts
+        if: inputs.scripts_ref != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: syntasso/ci
+          # github.workflow_sha resolves to the calling workflow's SHA inside a reusable
+          # workflow, so the caller passes the ref instead.
+          ref: ${{ inputs.scripts_ref }}
+          path: .ci-scripts
+
+      - name: Retry gh when GitHub's API has a blip
+        if: inputs.scripts_ref != ''
+        # Copied out of the workspace, so a later checkout can't clean it away.
+        run: |
+          mkdir -p "$RUNNER_TEMP/gh-retry"
+          cp .ci-scripts/scripts/gh-retry/gh "$RUNNER_TEMP/gh-retry/gh"
+          echo "$RUNNER_TEMP/gh-retry" >> "$GITHUB_PATH"
+
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
