@@ -17,8 +17,9 @@ name: Experiment - Release docs merge
 #
 # Docs PRs with the -next label that are not linked from a released PR stay open.
 #
-# Call it with `secrets: inherit`. It uses RELEASE_PLEASE_TOKEN (to merge, and so a branch
-# update starts the docs build), EXPERIMENT_RELEASES_SLACK_WEBHOOK_URL, and AWS_ACCESS_KEY_ID
+# Call it with `secrets: inherit`. It uses the release bot App (RELEASE_BOT_APP_ID and
+# RELEASE_BOT_APP_PRIVATE_KEY: to merge, and so a branch update starts the docs build),
+# EXPERIMENT_RELEASES_SLACK_WEBHOOK_URL, and AWS_ACCESS_KEY_ID
 # and AWS_SECRET_ACCESS_KEY (or the *_FOR_RELEASES ones) when no aws-role-arn is given.
 
 on:
@@ -70,10 +71,25 @@ jobs:
       COMPONENT: ${{ inputs.component }}
       DOCS_REPO: ${{ inputs.docs-repo }}
       DOCS_CHECK: ${{ inputs.docs-check }}
-      GH_TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN }}
     steps:
+      # The token only covers the repos listed here, so add the docs repo.
+      - name: List the repos the release bot token needs
+        id: token-repos
+        run: echo "list=${GITHUB_REPOSITORY#*/},${DOCS_REPO#*/}" >> "$GITHUB_OUTPUT"
+
+      - name: Get a release bot token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ vars.RELEASE_BOT_APP_ID }}
+          private-key: ${{ secrets.RELEASE_BOT_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ steps.token-repos.outputs.list }}
+
       - name: Find the oldest open release notes PR
         id: notes
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
           notes_pr=$(gh pr list --repo "$DOCS_REPO" --state open --limit 100 --json number,headRefName \
             --jq "[.[] | select(.headRefName | startswith(\"release-notes/$COMPONENT-v\"))] | sort_by(.number) | .[0] // empty")
@@ -125,6 +141,7 @@ jobs:
         id: merge
         if: steps.notes.outputs.number != ''
         env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
           NOTES_PR: ${{ steps.notes.outputs.number }}
           VERSION: ${{ steps.notes.outputs.version }}
         run: |
@@ -217,6 +234,7 @@ jobs:
       - name: Tell the experiment channel the docs are live
         if: steps.merge.outputs.live == 'true'
         env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
           WEBHOOK: ${{ secrets.EXPERIMENT_RELEASES_SLACK_WEBHOOK_URL }}
           NOTES_PR: ${{ steps.notes.outputs.number }}
           VERSION: ${{ steps.notes.outputs.version }}
