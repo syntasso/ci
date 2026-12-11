@@ -10,8 +10,14 @@ on:
     secrets:
       repo_token:
         required: true
+      # Merge with a GitHub App token when app_id and app_private_key are set. Otherwise
+      # fall back to gh_action_trigger_token (a syntassodev PAT), so older callers still work.
+      app_id:
+        required: false
+      app_private_key:
+        required: false
       gh_action_trigger_token:
-        required: true
+        required: false
 
 permissions:
   pull-requests: write
@@ -29,6 +35,8 @@ jobs:
     runs-on: ubuntu-latest
     # pull_request_target is blocked by default in public repositories, so callers move to pull_request.
     if: github.actor == 'dependabot[bot]' && (github.event_name == 'pull_request' || github.event_name == 'pull_request_target')
+    env:
+      HAS_APP: ${{ secrets.app_private_key != '' }}
     steps:
       - name: Fetch Dependabot metadata
         id: metadata
@@ -101,10 +109,19 @@ jobs:
             echo "held=false" >> "$GITHUB_OUTPUT"
           fi
 
+      # Minted here, after the CI wait, because App tokens only last an hour.
+      - name: Get a dependency automation App token
+        id: app-token
+        if: steps.eligible.outputs.result == 'true' && steps.recheck.outputs.held != 'true' && env.HAS_APP == 'true'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.app_id }}
+          private-key: ${{ secrets.app_private_key }}
+
       - name: Merge
         if: steps.eligible.outputs.result == 'true' && steps.recheck.outputs.held != 'true'
         env:
-          GH_TOKEN: ${{ secrets.gh_action_trigger_token }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.gh_action_trigger_token }}
         run: |
           echo "Auto-merging: ${{ steps.eligible.outputs.reason }}"
           # Pin to the head that was actually age/CI-checked — a push landing
