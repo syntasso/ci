@@ -27,8 +27,9 @@ name: Experiment - Release auto-merge
 # also run this on a weekday morning schedule, so a release held over the weekend merges on
 # Monday without waiting for the next push to main.
 #
-# Call it with `secrets: inherit`. It uses RELEASE_PLEASE_TOKEN (a merge with GITHUB_TOKEN
-# would not start the tag workflow) and EXPERIMENT_RELEASES_SLACK_WEBHOOK_URL.
+# Call it with `secrets: inherit`. It uses the release bot App (RELEASE_BOT_APP_ID and
+# RELEASE_BOT_APP_PRIVATE_KEY: a merge with GITHUB_TOKEN would not start the tag workflow)
+# and EXPERIMENT_RELEASES_SLACK_WEBHOOK_URL.
 
 on:
   workflow_call:
@@ -71,10 +72,18 @@ jobs:
       REQUIRED_CHECKS: ${{ inputs.required-checks }}
       HOLD_LABEL: ${{ inputs.hold-label }}
       MERGE_ON_WEEKENDS: ${{ inputs.merge-on-weekends }}
-      GH_TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN }}
     steps:
+      - name: Get a release bot token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ vars.RELEASE_BOT_APP_ID }}
+          private-key: ${{ secrets.RELEASE_BOT_APP_PRIVATE_KEY }}
+
       - name: Merge the release PR if it is safe
         id: merge
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
           release_pr=$(gh pr list --repo "$GITHUB_REPOSITORY" --state open \
             --head "release-please--branches--main--components--$COMPONENT" \

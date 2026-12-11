@@ -19,8 +19,9 @@ name: Experiment - Release notes PR
 # It opens one PR at a time. The next release waits until the last notes PR is merged,
 # so the PRs never conflict with each other.
 #
-# Call it with `secrets: inherit`. It uses RELEASE_PLEASE_TOKEN (so the docs PR starts the
-# docs build) and EXPERIMENT_RELEASES_SLACK_WEBHOOK_URL.
+# Call it with `secrets: inherit`. It uses the release bot App (RELEASE_BOT_APP_ID and
+# RELEASE_BOT_APP_PRIVATE_KEY, so the docs PR starts the docs build) and
+# EXPERIMENT_RELEASES_SLACK_WEBHOOK_URL.
 
 on:
   workflow_call:
@@ -117,8 +118,25 @@ jobs:
       cancel-in-progress: false
     env:
       COMPONENT: ${{ inputs.component }}
-      GH_TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN }}
     steps:
+      # The token only covers the repos listed here: this one, the docs repo, and the chart
+      # repo when it is set.
+      - name: List the repos the release bot token needs
+        id: token-repos
+        env:
+          DOCS_REPO: ${{ inputs.docs-repo }}
+          CHART_REPO: ${{ inputs.chart-repo }}
+        run: echo "list=${GITHUB_REPOSITORY#*/},${DOCS_REPO#*/}${CHART_REPO:+,${CHART_REPO#*/}}" >> "$GITHUB_OUTPUT"
+
+      - name: Get a release bot token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ vars.RELEASE_BOT_APP_ID }}
+          private-key: ${{ secrets.RELEASE_BOT_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ steps.token-repos.outputs.list }}
+
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -128,6 +146,7 @@ jobs:
       - name: Find the oldest release without a notes PR
         id: release
         env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
           FIRST_VERSION: ${{ inputs.first-version }}
           DOCS_REPO: ${{ inputs.docs-repo }}
         run: |
@@ -172,6 +191,7 @@ jobs:
         id: chart
         if: steps.release.outputs.version != ''
         env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
           VERSION: ${{ steps.release.outputs.version }}
           TAG: ${{ steps.release.outputs.tag }}
           CHART_REPO: ${{ inputs.chart-repo }}
@@ -248,6 +268,7 @@ jobs:
         id: notes
         if: steps.chart.outputs.ready == 'true'
         env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
           VERSION: ${{ steps.release.outputs.version }}
           TAG: ${{ steps.release.outputs.tag }}
           PREVIOUS_TAG: ${{ steps.release.outputs.previous-tag }}
@@ -420,13 +441,14 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ inputs.docs-repo }}
-          token: ${{ secrets.RELEASE_PLEASE_TOKEN }}
+          token: ${{ steps.app-token.outputs.token }}
           path: docs-repo
 
       - name: Open the release notes PR
         id: pr
         if: steps.chart.outputs.ready == 'true'
         env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
           VERSION: ${{ steps.release.outputs.version }}
           BRANCH: ${{ steps.release.outputs.branch }}
           CHART_NAME: ${{ inputs.chart-name }}
@@ -499,8 +521,8 @@ jobs:
           git diff
 
           title="docs($DOCS_SCOPE): release notes for $DISPLAY_NAME v$VERSION"
-          git config user.name "syntassodev"
-          git config user.email "kratix@syntasso.io"
+          git config user.name "syntasso-release-bot[bot]"
+          git config user.email "367823452+syntasso-release-bot[bot]@users.noreply.github.com"
           git switch -c "$BRANCH"
           git add "$DOCS_FILE"
           git commit -m "$title"

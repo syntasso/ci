@@ -13,8 +13,9 @@ name: Experiment - Release PR
 # A person's PR of another type must have a NONE release note, or the notes PR fails.
 #
 # Call it from the job that runs once the component's tests pass on main, with
-# `secrets: inherit`. It uses RELEASE_PLEASE_TOKEN, because a PR opened with GITHUB_TOKEN
-# starts no workflow, so the candidate build would never run.
+# `secrets: inherit`. It uses the release bot App (RELEASE_BOT_APP_ID and
+# RELEASE_BOT_APP_PRIVATE_KEY), because a PR opened with GITHUB_TOKEN starts no workflow,
+# so the candidate build would never run.
 
 on:
   workflow_call:
@@ -52,8 +53,14 @@ jobs:
     env:
       COMPONENT: ${{ inputs.component }}
       PACKAGE_PATH: ${{ inputs.path }}
-      GH_TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN }}
     steps:
+      - name: Get a release bot token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ vars.RELEASE_BOT_APP_ID }}
+          private-key: ${{ secrets.RELEASE_BOT_APP_PRIVATE_KEY }}
+
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -66,6 +73,7 @@ jobs:
       - name: Pick the next version
         id: version
         env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
           BOT_AUTHORS: ${{ inputs.bot-authors }}
           EXCLUDE_PATHS: ${{ inputs.exclude-paths }}
         run: |
@@ -134,6 +142,7 @@ jobs:
 
       - name: Open or update the release PR
         env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
           RELEASE_AS: ${{ steps.version.outputs.release-as }}
         run: |
           release_as_args=()
