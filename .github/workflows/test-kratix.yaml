@@ -178,11 +178,23 @@ jobs:
               WORKER_STATESTORE_TYPE: "GitStateStore"
         shard:
           - name: config
-            filter: "config-mutating"
+            filter: "config-mutating && !promise-v1"
           - name: destinations
-            filter: "destination || git-recovery || compound-promise"
+            filter: "(destination || git-recovery || compound-promise) && !promise-v1"
+          - name: promise-v1
+            filter: "promise-v1"
           - name: rest
-            filter: "!config-mutating && !destination && !git-recovery && !compound-promise"
+            filter: "!config-mutating && !destination && !git-recovery && !compound-promise && !promise-v1"
+        # The v1 engine doesn't change the scheduler, Destinations or state store
+        # writers, so a second state store would test the same code twice.
+        exclude:
+          - flags:
+              name: git
+              env:
+                WORKER_STATESTORE_TYPE: "GitStateStore"
+            shard:
+              name: promise-v1
+              filter: "promise-v1"
 
     name: system-test (${{ matrix.flags.name }}, ${{ matrix.shard.name }})
     env:
