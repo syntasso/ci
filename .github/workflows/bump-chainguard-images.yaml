@@ -25,10 +25,20 @@ jobs:
         run: |
           terraform init -upgrade
           terraform output --json > credentials.json
-          echo "ASSUME_CI_ECR_READ_WRITE_ROLE_ARN=$(yq eval '.assume_ci_ecr_read_write_role_arn.value' credentials.json --output-format=yaml)" >> "$GITHUB_ENV"
-          echo "CI_USER_ACCESS_KEY_ID=$(yq eval '.ci_user_access_key_id.value' credentials.json --output-format=yaml)" >> "$GITHUB_ENV"
-          echo "CI_USER_SECRET_ACCESS_KEY=$(yq eval '.ci_user_secret_access_key.value' credentials.json --output-format=yaml)" >> "$GITHUB_ENV"
-          echo "REGION=$(yq eval '.aws_region.value' credentials.json --output-format=yaml)" >> "$GITHUB_ENV"
+          # syntasso/ci is public. GitHub only masks values from `secrets.*`, so mask
+          # the CI user's key before it reaches $GITHUB_ENV, or every later step
+          # prints it in its env block.
+          role_arn="$(yq eval '.assume_ci_ecr_read_write_role_arn.value' credentials.json --output-format=yaml)"
+          access_key_id="$(yq eval '.ci_user_access_key_id.value' credentials.json --output-format=yaml)"
+          secret_access_key="$(yq eval '.ci_user_secret_access_key.value' credentials.json --output-format=yaml)"
+          region="$(yq eval '.aws_region.value' credentials.json --output-format=yaml)"
+          rm credentials.json
+          echo "::add-mask::$access_key_id"
+          echo "::add-mask::$secret_access_key"
+          echo "ASSUME_CI_ECR_READ_WRITE_ROLE_ARN=$role_arn" >> "$GITHUB_ENV"
+          echo "CI_USER_ACCESS_KEY_ID=$access_key_id" >> "$GITHUB_ENV"
+          echo "CI_USER_SECRET_ACCESS_KEY=$secret_access_key" >> "$GITHUB_ENV"
+          echo "REGION=$region" >> "$GITHUB_ENV"
         env:
           TF_TOKEN_app_terraform_io: ${{ secrets.TF_TOKEN_app_terraform_io }}
       - name: Configure AWS Credentials
