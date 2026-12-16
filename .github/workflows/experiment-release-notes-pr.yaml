@@ -506,6 +506,14 @@ jobs:
           open(docs_file, "w").write("\n".join(lines))
           EOF
           else
+            # The minor's entry may be under another heading, such as "### v0.4.0" after a
+            # hand edit. A new entry would then show the minor twice, so stop instead.
+            minor_pattern="^### \[?v?$(sed 's/\./\\./g' <<< "${VERSION%.*}")\.[0-9]+"
+            if other_headings=$(grep -nE "$minor_pattern" "$DOCS_FILE"); then
+              echo "::error::$DOCS_FILE has no '$minor_heading' entry, but it has another heading for a v${VERSION%.*} release: $other_headings. Rename that heading to '$minor_heading', then rerun this job."
+              exit 1
+            fi
+
             echo "v$VERSION starts a new '$minor_heading' entry."
             # Put the new entry straight under the heading, above the older entries.
             awk -v entry_file=../entry.md '
