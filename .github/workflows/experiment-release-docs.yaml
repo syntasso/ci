@@ -746,10 +746,21 @@ jobs:
             exit 1
           }
 
+          # Prints yes when GitHub will not merge the PR yet, for example while a required
+          # check is still running. kratix-docs has no required checks, but the sandbox does.
+          merge_is_blocked() {
+            case "$(gh pr view "$1" --repo "$DOCS_REPO" --json mergeStateStatus --jq .mergeStateStatus)" in
+              BLOCKED | UNKNOWN) echo yes ;;
+              *) echo no ;;
+            esac
+          }
+
           # Does as much as it can now. Sets waiting_for when a build has not passed yet, and
-          # leaves it empty once the notes PR has merged.
+          # leaves it empty once the notes PR has merged. Sets blocked_pr when GitHub will not
+          # merge a PR yet.
           merge_what_is_ready() {
             waiting_for=""
+            blocked_pr=""
 
             notes_body=$(gh pr view "$NOTES_PR" --repo "$DOCS_REPO" --json body --jq .body | tr -d '\r')
             if ! docs_prs=$(read_docs_prs_list "$notes_body"); then
@@ -778,6 +789,11 @@ jobs:
                 waiting_for="the $DOCS_CHECK check on $docs_pr (${result:-not started})"
                 return
               fi
+              if [ "$(merge_is_blocked "$docs_pr")" = yes ]; then
+                waiting_for="GitHub to allow merging $docs_pr"
+                blocked_pr="$docs_pr"
+                return
+              fi
 
               gh pr merge "$docs_pr" --squash --match-head-commit "$head_sha"
               echo "$docs_pr: merged"
@@ -801,6 +817,11 @@ jobs:
               waiting_for="the $DOCS_CHECK check on release notes PR #$NOTES_PR (${result:-not started})"
               return
             fi
+            if [ "$(merge_is_blocked "$NOTES_PR")" = yes ]; then
+              waiting_for="GitHub to allow merging release notes PR #$NOTES_PR"
+              blocked_pr="release notes PR #$NOTES_PR"
+              return
+            fi
 
             gh pr merge "$NOTES_PR" --repo "$DOCS_REPO" --squash --delete-branch --match-head-commit "$notes_head_sha"
           }
@@ -814,6 +835,9 @@ jobs:
               exit 0
             fi
             if [ "$(date +%s)" -ge "$give_up_at" ]; then
+              if [ -n "$blocked_pr" ]; then
+                stuck "GitHub still will not merge $blocked_pr after $WAIT_MINUTES minutes. Check its required checks and reviews."
+              fi
               echo "Still waiting for $waiting_for after $WAIT_MINUTES minutes. The next run carries on."
               exit 0
             fi
