@@ -5,7 +5,7 @@ name: Experiment - Release docs
 # Writes and merges the release notes for every component on the automated release path.
 # One caller runs this for all components, so there is one schedule, not one per repo.
 #
-# The "Find work" job checks each component in COMPONENTS. A component has work when its
+# The "Find work" job checks each component in DEFAULT_COMPONENTS. A component has work when its
 # latest release has no merged (or closed) release notes PR. When nothing has work, the
 # run ends after that one job.
 #
@@ -24,11 +24,15 @@ name: Experiment - Release docs
 # experiment-release-publish.yaml starts the caller for a component after each release,
 # so the schedule is only a safety net.
 #
-# To add a component, add it to COMPONENTS. Its repo must be one the release bot App is
+# To add a component, add it to DEFAULT_COMPONENTS. Its repo must be one the release bot App is
 # installed on.
 #
-# Call it with `secrets: inherit` and `actions: write`. It uses the release bot App
-# (RELEASE_BOT_APP_ID and RELEASE_BOT_APP_PRIVATE_KEY) and
+# The inputs other than component are for the sandbox repo
+# (syntasso/experiment-automating-releases), which stands in for the real repos. Their
+# defaults are the real ones.
+#
+# Call it with `secrets: inherit`, `actions: write` and `id-token: write`. It uses the
+# release bot App (RELEASE_BOT_APP_ID and RELEASE_BOT_APP_PRIVATE_KEY) and
 # EXPERIMENT_RELEASES_SLACK_WEBHOOK_URL.
 
 on:
@@ -36,6 +40,24 @@ on:
     inputs:
       component:
         description: Optional. Only look at this component, e.g. ske-portal-controller. Empty means every component.
+        type: string
+        default: ''
+      components:
+        description: Optional. A JSON list of components, in the same shape as DEFAULT_COMPONENTS, to use instead of it.
+        type: string
+        default: ''
+      docs-repo:
+        description: The docs repo
+        type: string
+        default: syntasso/kratix-docs
+      releases-bucket:
+        description: The S3 bucket the release files are in
+        type: string
+        default: syntasso-enterprise-releases
+      aws-role-arn:
+        description: >-
+          Optional. The AWS role to assume (with GitHub OIDC) to read the bucket. Leave it
+          empty for a bucket anyone can list.
         type: string
         default: ''
 
@@ -48,8 +70,9 @@ jobs:
     outputs:
       components: ${{ steps.find.outputs.components }}
     env:
-      DOCS_REPO: syntasso/kratix-docs
-      COMPONENTS: |
+      DOCS_REPO: ${{ inputs.docs-repo }}
+      COMPONENTS_FROM_CALLER: ${{ inputs.components }}
+      DEFAULT_COMPONENTS: |
         [
           {
             "component": "ske-portal-controller",
@@ -105,6 +128,9 @@ jobs:
           }
         ]
     steps:
+      - name: Pick the components
+        run: echo "COMPONENTS=$(jq -c . <<< "${COMPONENTS_FROM_CALLER:-$DEFAULT_COMPONENTS}")" >> "$GITHUB_ENV"
+
       - name: List the repos the release bot token needs
         id: token-repos
         run: |
@@ -131,7 +157,7 @@ jobs:
           }
 
           if [ -n "$ONLY_COMPONENT" ] && ! jq -e --arg c "$ONLY_COMPONENT" 'any(.[]; .component == $c)' <<< "$COMPONENTS" > /dev/null; then
-            echo "::error::$ONLY_COMPONENT is not in COMPONENTS."
+            echo "::error::$ONLY_COMPONENT is not in the list of components."
             exit 1
           fi
 
@@ -178,6 +204,7 @@ jobs:
       contents: read
       # To read this workflow's earlier runs, and to start it again for the next release.
       actions: write
+      id-token: write
     strategy:
       fail-fast: false
       matrix:
@@ -188,9 +215,9 @@ jobs:
     env:
       COMPONENT: ${{ matrix.component }}
       COMPONENT_REPO: ${{ matrix.repo }}
-      DOCS_REPO: syntasso/kratix-docs
+      DOCS_REPO: ${{ inputs.docs-repo }}
       DOCS_CHECK: build
-      RELEASES_BUCKET: syntasso-enterprise-releases
+      RELEASES_BUCKET: ${{ inputs.releases-bucket }}
       WAIT_MINUTES: 15
     steps:
       # The token only covers the repos listed here: the component's repo, the docs repo,
@@ -651,16 +678,30 @@ jobs:
             echo "version=$version"
           } >> "$GITHUB_OUTPUT"
 
-      # The bucket can be listed by anyone, so this needs no AWS login.
+      - name: Log in to AWS with the role
+        if: steps.open-notes.outputs.number != '' && inputs.aws-role-arn != ''
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          aws-region: eu-west-2
+          role-to-assume: ${{ inputs.aws-role-arn }}
+
+      # The real bucket can be listed by anyone, so it needs no AWS login.
       - name: Check the release is in S3
         id: s3
         if: steps.open-notes.outputs.number != ''
         env:
           VERSION: ${{ steps.open-notes.outputs.version }}
           BUCKET_PATH: ${{ matrix.bucket-path }}
+          AWS_ROLE_ARN: ${{ inputs.aws-role-arn }}
         run: |
-          listing=$(curl -sSf "https://$RELEASES_BUCKET.s3.eu-west-2.amazonaws.com/?list-type=2&max-keys=1&prefix=$BUCKET_PATH/v$VERSION/")
-          if grep -q '<KeyCount>0</KeyCount>' <<< "$listing"; then
+          if [ -n "$AWS_ROLE_ARN" ]; then
+            key_count=$(aws s3api list-objects-v2 --no-paginate --max-keys 1 --bucket "$RELEASES_BUCKET" \
+              --prefix "$BUCKET_PATH/v$VERSION/" --query KeyCount --output text)
+          else
+            listing=$(curl -sSf "https://$RELEASES_BUCKET.s3.eu-west-2.amazonaws.com/?list-type=2&max-keys=1&prefix=$BUCKET_PATH/v$VERSION/")
+            key_count=$(grep -oE '<KeyCount>[0-9]+</KeyCount>' <<< "$listing" | tr -dc 0-9)
+          fi
+          if [ "$key_count" = 0 ]; then
             problem="v$VERSION is not in s3://$RELEASES_BUCKET/$BUCKET_PATH/v$VERSION/. Docs must not merge before the release is available."
             echo "::error::$problem"
             echo "problem=$problem" >> "$GITHUB_OUTPUT"

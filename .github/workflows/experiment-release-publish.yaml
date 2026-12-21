@@ -10,8 +10,9 @@ name: Experiment - Release publish
 # from release-files-command) are made from the same image digest and tagged source, so
 # uploading them again gives the same content.
 #
-# At the end it starts release-docs.yaml in enterprise-kratix for the component, which
-# calls experiment-release-docs.yaml to write and merge the release notes.
+# At the end it starts docs-workflow (by default release-docs.yaml in enterprise-kratix)
+# for the component. That calls experiment-release-docs.yaml to write and merge the
+# release notes.
 #
 # Call it with `secrets: inherit`. It uses EXPERIMENT_RELEASES_SLACK_WEBHOOK_URL, the
 # release bot App (RELEASE_BOT_APP_ID and RELEASE_BOT_APP_PRIVATE_KEY), and
@@ -68,6 +69,14 @@ on:
         description: Optional. Set up this Go version before running release-files-command
         type: string
         default: ''
+      docs-workflow-repo:
+        description: The repo (in this org) whose docs-workflow writes and merges the release notes
+        type: string
+        default: enterprise-kratix
+      docs-workflow:
+        description: The workflow that calls experiment-release-docs.yaml. Publish starts it for this component.
+        type: string
+        default: release-docs.yaml
 
 jobs:
   publish:
@@ -290,7 +299,7 @@ jobs:
           app-id: ${{ vars.RELEASE_BOT_APP_ID }}
           private-key: ${{ secrets.RELEASE_BOT_APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
-          repositories: enterprise-kratix
+          repositories: ${{ inputs.docs-workflow-repo }}
 
       # The release is published by now, so a problem here must not fail the job. The release
       # docs schedule picks the release up instead.
@@ -298,8 +307,10 @@ jobs:
         if: steps.docs-token.outcome == 'success'
         env:
           GH_TOKEN: ${{ steps.docs-token.outputs.token }}
+          DOCS_WORKFLOW_REPO: ${{ inputs.docs-workflow-repo }}
+          DOCS_WORKFLOW: ${{ inputs.docs-workflow }}
         run: |
-          gh workflow run release-docs.yaml --repo "$GITHUB_REPOSITORY_OWNER/enterprise-kratix" --ref main -f component="$COMPONENT" \
+          gh workflow run "$DOCS_WORKFLOW" --repo "$GITHUB_REPOSITORY_OWNER/$DOCS_WORKFLOW_REPO" --ref main -f component="$COMPONENT" \
             || echo "::warning::Could not start the release docs. The release docs schedule will pick v${TAG#"$COMPONENT"-v} up."
 
       - name: Tell the experiment channel the publish failed
