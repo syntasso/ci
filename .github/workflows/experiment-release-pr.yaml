@@ -9,7 +9,7 @@ name: Experiment - Release PR
 #     bumps), and people's PRs of other types, such as chore, ci, docs or test.
 #
 # So a patch never has a feature or fix from a person. That lets
-# experiment-release-notes-pr.yaml fold each patch into its minor's release notes entry.
+# experiment-release-docs.yaml fold each patch into its minor's release notes entry.
 # A person's PR of another type must have a NONE release note, or the notes PR fails.
 #
 # Call it from the job that runs once the component's tests pass on main, with

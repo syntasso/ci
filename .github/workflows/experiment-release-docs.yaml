@@ -1,0 +1,850 @@
+name: Experiment - Release docs
+
+# Part of the automated releases experiment (syntasso/enterprise-kratix#1679 and #1680).
+#
+# Writes and merges the release notes for every component on the automated release path.
+# One caller runs this for all components, so there is one schedule, not one per repo.
+#
+# The "Find work" job checks each component in COMPONENTS. A component has work when its
+# latest release has no merged (or closed) release notes PR. When nothing has work, the
+# run ends after that one job.
+#
+# Each component with work gets one job. It:
+#
+#   1. Opens the release notes PR for the oldest release that has none (it waits for a
+#      chart release first, when the component ships in a chart).
+#   2. Checks the release is in S3. Docs must never go out before the release.
+#   3. Merges each docs PR listed in the notes PR's description, once its docs build passes.
+#   4. Merges the notes PR last, because it links to the pages the docs PRs add.
+#
+# It waits in the job for the docs builds, for up to WAIT_MINUTES. If they are still
+# running after that, the next run carries on. After a notes PR merges, it starts the
+# caller again for that component if a newer release is waiting.
+#
+# experiment-release-publish.yaml starts the caller for a component after each release,
+# so the schedule is only a safety net.
+#
+# To add a component, add it to COMPONENTS. Its repo must be one the release bot App is
+# installed on.
+#
+# Call it with `secrets: inherit` and `actions: write`. It uses the release bot App
+# (RELEASE_BOT_APP_ID and RELEASE_BOT_APP_PRIVATE_KEY) and
+# EXPERIMENT_RELEASES_SLACK_WEBHOOK_URL.
+
+on:
+  workflow_call:
+    inputs:
+      component:
+        description: Optional. Only look at this component, e.g. ske-portal-controller. Empty means every component.
+        type: string
+        default: ''
+
+jobs:
+  find-work:
+    name: Find work
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      components: ${{ steps.find.outputs.components }}
+    env:
+      DOCS_REPO: syntasso/kratix-docs
+      COMPONENTS: |
+        [
+          {
+            "component": "ske-portal-controller",
+            "repo": "syntasso/enterprise-kratix",
+            "path": "ske-portal-controller/",
+            "exclude-paths": "ske-portal-controller/portal-patch/",
+            "display-name": "Portal Controller",
+            "first-version": "0.9.1",
+            "bucket-path": "ske-portal-controller",
+            "docs-file": "docs/ske/08-releases-and-support/04-integrations/00-ske-portal-controller.mdx",
+            "docs-label": "ske-portal-controller-next",
+            "docs-page-url": "https://docs.kratix.io/ske/releases/ske-portal-controller",
+            "chart-repo": "syntasso/helm-charts",
+            "chart-tag-prefix": "ske-operator-v",
+            "chart-values-file": "ske-operator/values.yaml",
+            "chart-version-key": ".portalIntegration.version",
+            "chart-name": "SKE Operator Helm Chart",
+            "chart-url-base": "http://syntasso-enterprise-releases.s3-website.eu-west-2.amazonaws.com/#ske-operator-helm-chart/",
+            "max-wait-hours": 3
+          },
+          {
+            "component": "portal-patch",
+            "repo": "syntasso/enterprise-kratix",
+            "path": "ske-portal-controller/portal-patch/",
+            "display-name": "Portal Patch",
+            "first-version": "0.8.9",
+            "bucket-path": "portal-patch",
+            "docs-file": "docs/ske/08-releases-and-support/04-integrations/01-portal-patch.mdx",
+            "docs-label": "ske-portal-patch-next",
+            "docs-page-url": "https://docs.kratix.io/ske/releases/portal-patch"
+          },
+          {
+            "component": "ske-tfstate-finder",
+            "repo": "syntasso/ske-images",
+            "path": "ske-tfstate-finder/",
+            "display-name": "Terraform State Finder",
+            "first-version": "0.13.7",
+            "bucket-path": "aspects/ske-tfstate-finder",
+            "docs-file": "docs/ske/08-releases-and-support/05-pipeline-stages/00-tfstate-finder.mdx",
+            "docs-label": "ske-tfstate-finder-next",
+            "docs-page-url": "https://docs.kratix.io/ske/releases/pipeline-stages/tfstate-finder"
+          },
+          {
+            "component": "ske-mcp-server",
+            "repo": "syntasso/ske-mcp-server",
+            "path": ".",
+            "display-name": "SKE MCP Server",
+            "first-version": "0.2.10",
+            "bucket-path": "ske-mcp-server",
+            "docs-file": "docs/ske/08-releases-and-support/04-integrations/04-ske-mcp-server.mdx",
+            "docs-label": "ske-mcp-server-next",
+            "docs-page-url": "https://docs.kratix.io/ske/releases/ske-mcp-server"
+          }
+        ]
+    steps:
+      - name: List the repos the release bot token needs
+        id: token-repos
+        run: |
+          list=$(jq -r --arg docs_repo "$DOCS_REPO" '[.[].repo, $docs_repo | sub("^[^/]+/"; "")] | unique | join(",")' <<< "$COMPONENTS")
+          echo "list=$list" >> "$GITHUB_OUTPUT"
+
+      - name: Get a release bot token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ vars.RELEASE_BOT_APP_ID }}
+          private-key: ${{ secrets.RELEASE_BOT_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ steps.token-repos.outputs.list }}
+
+      - name: Find the components whose latest release has no merged notes PR
+        id: find
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          ONLY_COMPONENT: ${{ inputs.component }}
+        run: |
+          version_is_older() {
+            [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -1)" = "$1" ]
+          }
+
+          if [ -n "$ONLY_COMPONENT" ] && ! jq -e --arg c "$ONLY_COMPONENT" 'any(.[]; .component == $c)' <<< "$COMPONENTS" > /dev/null; then
+            echo "::error::$ONLY_COMPONENT is not in COMPONENTS."
+            exit 1
+          fi
+
+          with_work="[]"
+          while read -r entry; do
+            component=$(jq -r .component <<< "$entry")
+            if [ -n "$ONLY_COMPONENT" ] && [ "$component" != "$ONLY_COMPONENT" ]; then
+              continue
+            fi
+            repo=$(jq -r .repo <<< "$entry")
+            first_version=$(jq -r '."first-version"' <<< "$entry")
+
+            tags=$(gh api --paginate "repos/$repo/git/matching-refs/tags/$component-v" --jq '.[].ref | sub("^refs/tags/"; "")')
+            latest_tag=$(sort -V <<< "$tags" | tail -1)
+            if [ -z "$latest_tag" ]; then
+              echo "$component: no releases yet."
+              continue
+            fi
+            latest_version="${latest_tag#"$component"-v}"
+            if version_is_older "$latest_version" "$first_version"; then
+              echo "$component: v$latest_version is older than $first_version, so it has hand-written notes."
+              continue
+            fi
+
+            notes_pr_state=$(gh pr list --repo "$DOCS_REPO" --head "release-notes/$component-v$latest_version" --state all --json state --jq '.[0].state // empty')
+            if [ "$notes_pr_state" = "MERGED" ] || [ "$notes_pr_state" = "CLOSED" ]; then
+              echo "$component: the v$latest_version notes PR is $notes_pr_state. Nothing to do."
+              continue
+            fi
+
+            echo "$component: v$latest_version has no merged notes PR yet."
+            with_work=$(jq -c --argjson entry "$entry" '. + [$entry]' <<< "$with_work")
+          done < <(jq -c '.[]' <<< "$COMPONENTS")
+
+          echo "components=$with_work" >> "$GITHUB_OUTPUT"
+
+  docs:
+    name: ${{ matrix.component }} release docs
+    needs: find-work
+    if: needs.find-work.outputs.components != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      # To read this workflow's earlier runs, and to start it again for the next release.
+      actions: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.find-work.outputs.components) }}
+    concurrency:
+      group: experiment-release-docs-${{ matrix.component }}
+      cancel-in-progress: false
+    env:
+      COMPONENT: ${{ matrix.component }}
+      COMPONENT_REPO: ${{ matrix.repo }}
+      DOCS_REPO: syntasso/kratix-docs
+      DOCS_CHECK: build
+      RELEASES_BUCKET: syntasso-enterprise-releases
+      WAIT_MINUTES: 15
+    steps:
+      # The token only covers the repos listed here: the component's repo, the docs repo,
+      # and the chart repo when it is set.
+      - name: List the repos the release bot token needs
+        id: token-repos
+        env:
+          CHART_REPO: ${{ matrix.chart-repo }}
+        run: echo "list=${COMPONENT_REPO#*/},${DOCS_REPO#*/}${CHART_REPO:+,${CHART_REPO#*/}}" >> "$GITHUB_OUTPUT"
+
+      - name: Get a release bot token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ vars.RELEASE_BOT_APP_ID }}
+          private-key: ${{ secrets.RELEASE_BOT_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ steps.token-repos.outputs.list }}
+
+      - name: Checkout the component's repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ matrix.repo }}
+          token: ${{ steps.app-token.outputs.token }}
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Find the oldest release without a notes PR
+        id: release
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          FIRST_VERSION: ${{ matrix.first-version }}
+        run: |
+          version_is_older() {
+            [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -1)" = "$1" ]
+          }
+
+          previous_tag=""
+          for tag in $(git tag --list "$COMPONENT-v*" --sort=v:refname); do
+            version="${tag#"$COMPONENT"-v}"
+            if version_is_older "$version" "$FIRST_VERSION"; then
+              previous_tag="$tag"
+              continue
+            fi
+
+            branch="release-notes/$COMPONENT-v$version"
+            notes_pr_state=$(gh pr list --repo "$DOCS_REPO" --head "$branch" --state all --json state --jq '.[0].state // empty')
+            if [ "$notes_pr_state" = "MERGED" ] || [ "$notes_pr_state" = "CLOSED" ]; then
+              previous_tag="$tag"
+              continue
+            fi
+            if [ "$notes_pr_state" = "OPEN" ]; then
+              echo "The notes PR for v$version is still open. The next release waits until it is merged."
+              exit 0
+            fi
+
+            echo "v$version needs a notes PR. The release before it is ${previous_tag:-none}."
+            {
+              echo "version=$version"
+              echo "tag=$tag"
+              echo "previous-tag=$previous_tag"
+              echo "branch=$branch"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          done
+
+          echo "Every release has a notes PR."
+
+      - name: Find the chart release that ships it
+        id: chart
+        if: steps.release.outputs.version != ''
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          RUNS_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.release.outputs.version }}
+          TAG: ${{ steps.release.outputs.tag }}
+          CHART_REPO: ${{ matrix.chart-repo }}
+          CHART_TAG_PREFIX: ${{ matrix.chart-tag-prefix }}
+          CHART_VALUES_FILE: ${{ matrix.chart-values-file }}
+          CHART_VERSION_KEY: ${{ matrix.chart-version-key }}
+          MAX_WAIT_HOURS: ${{ matrix.max-wait-hours }}
+        run: |
+          if [ -z "$CHART_REPO" ]; then
+            echo "No chart is set, so the notes PR does not wait for a chart release."
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          version_is_older() {
+            [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -1)" = "$1" ]
+          }
+
+          # Walk the chart releases from newest to oldest. The chart we want is the oldest one
+          # that ships this version or a newer one.
+          #
+          # Each gh api result goes into a variable before it is used. If gh api fails (for
+          # example, on a rate limit) the assignment fails and the step stops. Inside a for list
+          # or a pipe, bash -e does not see the failure, and GitHub's error message would be read
+          # as chart tags and chart versions.
+          chart_version=""
+          chart_tags=$(gh api --paginate "repos/$CHART_REPO/git/matching-refs/tags/$CHART_TAG_PREFIX" \
+            --jq '.[].ref | sub("^refs/tags/"; "")')
+          for chart_tag in $(echo "$chart_tags" | sort -V -r); do
+            chart_values=$(gh api -H "Accept: application/vnd.github.raw" \
+              "repos/$CHART_REPO/contents/$CHART_VALUES_FILE?ref=$chart_tag")
+            shipped=$(echo "$chart_values" | yq "$CHART_VERSION_KEY")
+            shipped="${shipped#v}"
+            if version_is_older "$shipped" "$VERSION"; then
+              break
+            fi
+            chart_version="${chart_tag#"$CHART_TAG_PREFIX"}"
+          done
+
+          if [ -n "$chart_version" ]; then
+            echo "v$VERSION was released in chart $chart_version."
+            {
+              echo "version=$chart_version"
+              echo "ready=true"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          tag_time=$(git log -1 --format=%ct "$TAG")
+          waited_seconds=$(( $(date +%s) - tag_time ))
+          waited_hours=$(( waited_seconds / 3600 ))
+          summary="v$VERSION is waiting for a chart release (${waited_hours}h so far, limit ${MAX_WAIT_HOURS}h)"
+          echo "summary=$summary" >> "$GITHUB_OUTPUT"
+          if [ "$waited_seconds" -gt $(( MAX_WAIT_HOURS * 3600 )) ]; then
+            # A failed job posts to Slack. So only the first run past the limit fails. If this
+            # component's job has failed in a run since then, the alert has already gone out,
+            # and this run only warns.
+            limit_passed_at=$(date -u -d "@$(( tag_time + MAX_WAIT_HOURS * 3600 ))" +%Y-%m-%dT%H:%M:%SZ)
+            workflow_id=$(GH_TOKEN="$RUNS_TOKEN" gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .workflow_id)
+            failed_runs=$(GH_TOKEN="$RUNS_TOKEN" gh api -X GET "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow_id/runs" \
+              -f status=failure -f created=">=$limit_passed_at" --jq '.workflow_runs[].id')
+            for run_id in $failed_runs; do
+              failed_jobs=$(GH_TOKEN="$RUNS_TOKEN" gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs" \
+                --jq "[.jobs[] | select(.conclusion == \"failure\" and (.name | test(\"(^|/ )$COMPONENT release docs$\")))] | length")
+              if [ "$failed_jobs" -gt 0 ]; then
+                echo "::warning::$summary. An earlier run already failed and alerted, so this run does not."
+                exit 0
+              fi
+            done
+
+            echo "timed-out=true" >> "$GITHUB_OUTPUT"
+            echo "::error::$summary. Check the chart release in $CHART_REPO."
+            exit 1
+          fi
+          echo "$summary"
+
+      - name: Collect the release notes
+        id: notes
+        if: steps.chart.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          VERSION: ${{ steps.release.outputs.version }}
+          TAG: ${{ steps.release.outputs.tag }}
+          PREVIOUS_TAG: ${{ steps.release.outputs.previous-tag }}
+          FOLDER: ${{ matrix.path }}
+          EXCLUDE_PATHS: ${{ matrix.exclude-paths }}
+          BOT_AUTHORS: syntassodev
+          BUCKET_PATH: ${{ matrix.bucket-path }}
+          CHART_VERSION: ${{ steps.chart.outputs.version }}
+          CHART_NAME: ${{ matrix.chart-name }}
+          CHART_URL_BASE: ${{ matrix.chart-url-base }}
+        run: |
+          # Prints the lines inside a ```name fenced block. Fails if there is no such block.
+          read_block() {
+            awk -v name="$1" '
+              $0 ~ "^[[:space:]]*```" name "[[:space:]]*$" { inside = 1; found = 1; next }
+              inside && $0 ~ "^[[:space:]]*```[[:space:]]*$" { inside = 0; next }
+              inside { print }
+              END { exit !found }
+            ' <<< "$2"
+          }
+
+          # Turns a note into a markdown bullet. Later lines are indented under the first.
+          as_bullet() {
+            awk 'NR == 1 { print "* " $0; next } { print "  " $0 }' <<< "$1"
+          }
+
+          # A commit that only changes an excluded folder belongs to another component.
+          pathspecs=("$FOLDER")
+          while read -r excluded_path; do
+            pathspecs+=(":(exclude)$excluded_path")
+          done < <(sed '/^[[:space:]]*$/d' <<< "$EXCLUDE_PATHS")
+
+          if [ -n "$PREVIOUS_TAG" ]; then
+            commits=$(git log --format=%H "$PREVIOUS_TAG..$TAG" -- "${pathspecs[@]}")
+          else
+            commits=$(git log --format=%H "$TAG" -- "${pathspecs[@]}")
+          fi
+
+          : > fixes.md
+          : > features.md
+          : > maintenance.md
+          : > docs-prs.md
+          has_dependency_updates=false
+          seen_prs=" "
+          source_prs=""
+
+          for sha in $commits; do
+            pr=$(gh api "repos/$COMPONENT_REPO/commits/$sha/pulls" --jq '[.[] | select(.merged_at != null)][0] // empty')
+
+            # Base image bumps are pushed straight to main, so they have no PR.
+            if [ -z "$pr" ]; then
+              echo "$(git log -1 --format='%h %s' "$sha"): no PR, so it counts as a dependency update"
+              has_dependency_updates=true
+              continue
+            fi
+
+            number=$(jq -r .number <<< "$pr")
+            if [[ "$seen_prs" == *" $number "* ]]; then
+              continue
+            fi
+            seen_prs="$seen_prs$number "
+
+            head_ref=$(jq -r .head.ref <<< "$pr")
+            if [[ "$head_ref" == release-please--* ]]; then
+              continue
+            fi
+
+            title=$(jq -r .title <<< "$pr")
+            author=$(jq -r .user.login <<< "$pr")
+            author_type=$(jq -r .user.type <<< "$pr")
+            body=$(jq -r '.body // ""' <<< "$pr" | tr -d '\r')
+            source_prs="$source_prs- $(jq -r .html_url <<< "$pr")"$'\n'
+
+            # The merge step below merges these docs PRs after the release.
+            if docs_block=$(read_block docs-pr "$body"); then
+              grep -oE 'https://github\.com/[^[:space:]]+/pull/[0-9]+' <<< "$docs_block" >> docs-prs.md || true
+            fi
+
+            # Keep the note's own indentation, but drop blank lines and trailing spaces.
+            note=""
+            if block=$(read_block release-note "$body"); then
+              note=$(sed -E 's/[[:space:]]+$//' <<< "$block" | grep -v '^$' || true)
+            fi
+            note_is_none=false
+            if [[ "$note" =~ ^[[:space:]]*NONE$ ]]; then
+              note_is_none=true
+            fi
+
+            if [ "$author_type" = "Bot" ] || grep -qxF "$author" <<< "$BOT_AUTHORS"; then
+              if [ -z "$note" ] || [ "$note_is_none" = true ]; then
+                echo "#$number ($author): bot PR, so it counts as a dependency update"
+                has_dependency_updates=true
+                continue
+              fi
+            fi
+
+            if [ "$note_is_none" = true ]; then
+              echo "#$number: NONE, so it is left out"
+              continue
+            fi
+            if [ -z "$note" ]; then
+              echo "::warning::#$number has no release-note block, so its title is used: $title"
+              note="$title"
+            fi
+
+            if [[ "$title" =~ ^feat(\(.*\))?!?: ]]; then
+              as_bullet "$note" >> features.md
+            elif [[ "$title" =~ ^fix(\(.*\))?!?: ]]; then
+              as_bullet "$note" >> fixes.md
+            else
+              as_bullet "$note" >> maintenance.md
+            fi
+            echo "#$number: added to the notes"
+          done
+
+          # A patch can only be folded into its minor's entry when it has no notes of its own.
+          has_notes=false
+          if [ -s fixes.md ] || [ -s features.md ] || [ -s maintenance.md ]; then
+            has_notes=true
+          fi
+          echo "has-notes=$has_notes" >> "$GITHUB_OUTPUT"
+
+          if [ "$has_dependency_updates" = true ]; then
+            echo "* Dependency and base image updates." >> maintenance.md
+          fi
+
+          release_line="[v$VERSION](http://$RELEASES_BUCKET.s3-website.eu-west-2.amazonaws.com/#$BUCKET_PATH/v$VERSION/) ($(git log -1 --format=%cs "$TAG"))"
+          if [ -n "$CHART_VERSION" ]; then
+            release_line="$release_line, released via the $CHART_NAME [version $CHART_VERSION](${CHART_URL_BASE}$CHART_VERSION/)"
+          fi
+          echo "$release_line" > release-line.md
+
+          {
+            echo "### v${VERSION%.*}"
+            echo
+            echo "Latest version: $release_line"
+            if [ ! -s fixes.md ] && [ ! -s features.md ] && [ ! -s maintenance.md ]; then
+              echo
+              echo "No user-facing changes."
+            fi
+            if [ -s fixes.md ]; then
+              printf '\n#### Bug Fixes\n\n'
+              cat fixes.md
+            fi
+            if [ -s features.md ]; then
+              printf '\n#### Features\n\n'
+              cat features.md
+            fi
+            if [ -s maintenance.md ]; then
+              printf '\n#### Maintenance\n\n'
+              cat maintenance.md
+            fi
+          } > entry.md
+
+          printf '%s' "$source_prs" > source-prs.md
+          # Two code PRs can link the same docs PR. Write them as a markdown list, so GitHub
+          # shows each one as a link.
+          awk '!seen[$0]++ { print "- " $0 }' docs-prs.md > docs-prs.unique.md
+          mv docs-prs.unique.md docs-prs.md
+          if [ ! -s docs-prs.md ]; then
+            echo "- None" > docs-prs.md
+          fi
+          echo "--- docs PRs ---"
+          cat docs-prs.md
+          echo "--- entry ---"
+          cat entry.md
+
+      - name: Checkout the docs repo
+        if: steps.chart.outputs.ready == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.DOCS_REPO }}
+          token: ${{ steps.app-token.outputs.token }}
+          path: docs-repo
+
+      - name: Open the release notes PR
+        id: pr
+        if: steps.chart.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          VERSION: ${{ steps.release.outputs.version }}
+          BRANCH: ${{ steps.release.outputs.branch }}
+          CHART_NAME: ${{ matrix.chart-name }}
+          CHART_VERSION: ${{ steps.chart.outputs.version }}
+          DISPLAY_NAME: ${{ matrix.display-name }}
+          DOCS_FILE: ${{ matrix.docs-file }}
+          DOCS_SCOPE: ske
+          DOCS_LABEL: ${{ matrix.docs-label }}
+          HAS_NOTES: ${{ steps.notes.outputs.has-notes }}
+        run: |
+          cd docs-repo
+          if ! grep -qx '## Release Notes' "$DOCS_FILE"; then
+            echo "::error::$DOCS_FILE has no '## Release Notes' heading to add the entry under."
+            exit 1
+          fi
+
+          minor_heading="### v${VERSION%.*}"
+          if grep -qxF "$minor_heading" "$DOCS_FILE"; then
+            if [ "$HAS_NOTES" = true ]; then
+              echo "::error::v$VERSION is a patch of v${VERSION%.*}, but it has release notes of its own. A feat or fix from a person makes a new minor (see experiment-release-pr.yaml). Any other PR from a person needs a NONE release note."
+              exit 1
+            fi
+
+            echo "v$VERSION is a patch, so it updates the '$minor_heading' entry."
+            python3 - "$DOCS_FILE" "$minor_heading" "$(cat ../release-line.md)" <<'EOF'
+          import sys
+
+          docs_file, minor_heading, release_line = sys.argv[1:]
+          latest_prefix = "Latest version: "
+          earlier_heading = f"Earlier {minor_heading[4:]} versions. Patches only add dependency and base image updates:"
+
+          lines = open(docs_file).read().split("\n")
+
+          # The minor's entry runs until the next entry or section heading.
+          start = lines.index(minor_heading)
+          end = start + 1
+          while end < len(lines) and not lines[end].startswith(("### ", "## ")):
+              end += 1
+
+          latest = next(i for i in range(start, end) if lines[i].startswith(latest_prefix))
+          previous_release_line = lines[latest][len(latest_prefix):]
+          lines[latest] = latest_prefix + release_line
+
+          if earlier_heading in lines[start:end]:
+              # Newest first: straight under the list heading and its blank line.
+              lines.insert(lines.index(earlier_heading, start) + 2, "* " + previous_release_line)
+          else:
+              # At the end of the entry, before the blank lines that separate it from the next one.
+              at = end
+              while lines[at - 1] == "":
+                  at -= 1
+              lines[at:at] = ["", earlier_heading, "", "* " + previous_release_line]
+
+          open(docs_file, "w").write("\n".join(lines))
+          EOF
+          else
+            echo "v$VERSION starts a new '$minor_heading' entry."
+            # Put the new entry straight under the heading, above the older entries.
+            awk -v entry_file=../entry.md '
+              { print }
+              !added && $0 == "## Release Notes" {
+                print ""
+                while ((getline line < entry_file) > 0) print line
+                added = 1
+              }
+            ' "$DOCS_FILE" > "$DOCS_FILE.new"
+            mv "$DOCS_FILE.new" "$DOCS_FILE"
+          fi
+          git diff
+
+          title="docs($DOCS_SCOPE): release notes for $DISPLAY_NAME v$VERSION"
+          git config user.name "syntasso-release-bot[bot]"
+          git config user.email "367823452+syntasso-release-bot[bot]@users.noreply.github.com"
+          git switch -c "$BRANCH"
+          git add "$DOCS_FILE"
+          git commit -m "$title"
+          # The branch belongs to this bot. A failed earlier run may have pushed it already.
+          git push --force origin "$BRANCH"
+
+          {
+            if [ -n "$CHART_VERSION" ]; then
+              echo "Release notes for $DISPLAY_NAME v$VERSION, released via the $CHART_NAME version $CHART_VERSION."
+            else
+              echo "Release notes for $DISPLAY_NAME v$VERSION."
+            fi
+            echo
+            echo "Written by automation from the release-note blocks of these PRs:"
+            echo
+            cat ../source-prs.md
+            echo
+            echo "Docs PRs to merge before this one (from the docs-pr blocks of the PRs above):"
+            echo
+            # The merge step reads the links between these markers.
+            echo "<!-- docs-prs-to-merge: the docs merge job reads the links between these markers -->"
+            cat ../docs-prs.md
+            echo "<!-- /docs-prs-to-merge -->"
+            echo
+            echo "Part of the automated releases experiment (syntasso/enterprise-kratix#1679)."
+          } > ../pr-body.md
+
+          url=$(gh pr create --repo "$DOCS_REPO" --head "$BRANCH" --base main \
+            --title "$title" --body-file ../pr-body.md --label "$DOCS_LABEL")
+          echo "Opened $url"
+
+      - name: Find the oldest open release notes PR
+        id: open-notes
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          notes_pr=$(gh pr list --repo "$DOCS_REPO" --state open --limit 100 --json number,headRefName \
+            --jq "[.[] | select(.headRefName | startswith(\"release-notes/$COMPONENT-v\"))] | sort_by(.number) | .[0] // empty")
+          if [ -z "$notes_pr" ]; then
+            echo "No open release notes PR."
+            exit 0
+          fi
+
+          number=$(jq -r .number <<< "$notes_pr")
+          branch=$(jq -r .headRefName <<< "$notes_pr")
+          version="${branch#release-notes/"$COMPONENT"-v}"
+          echo "Release notes PR #$number is for v$version."
+          {
+            echo "number=$number"
+            echo "version=$version"
+          } >> "$GITHUB_OUTPUT"
+
+      # The bucket can be listed by anyone, so this needs no AWS login.
+      - name: Check the release is in S3
+        id: s3
+        if: steps.open-notes.outputs.number != ''
+        env:
+          VERSION: ${{ steps.open-notes.outputs.version }}
+          BUCKET_PATH: ${{ matrix.bucket-path }}
+        run: |
+          listing=$(curl -sSf "https://$RELEASES_BUCKET.s3.eu-west-2.amazonaws.com/?list-type=2&max-keys=1&prefix=$BUCKET_PATH/v$VERSION/")
+          if grep -q '<KeyCount>0</KeyCount>' <<< "$listing"; then
+            problem="v$VERSION is not in s3://$RELEASES_BUCKET/$BUCKET_PATH/v$VERSION/. Docs must not merge before the release is available."
+            echo "::error::$problem"
+            echo "problem=$problem" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+          echo "v$VERSION is in S3."
+
+      - name: Merge the docs PRs, then the release notes PR
+        id: merge
+        if: steps.open-notes.outputs.number != ''
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          NOTES_PR: ${{ steps.open-notes.outputs.number }}
+          VERSION: ${{ steps.open-notes.outputs.version }}
+        run: |
+          # Prints the lines between the <!-- docs-prs-to-merge --> markers that the
+          # "Open the release notes PR" step writes. Fails if the markers are missing.
+          read_docs_prs_list() {
+            awk '
+              /<!-- docs-prs-to-merge/ { inside = 1; found = 1; next }
+              /<!-- \/docs-prs-to-merge -->/ { inside = 0; next }
+              inside { print }
+              END { exit !found }
+            ' <<< "$1"
+          }
+
+          # Prints pass, fail or pending for the docs build on one commit, or nothing if it has
+          # not started. It reads one exact commit, so a later push cannot be merged unchecked.
+          build_result() {
+            gh api "repos/$DOCS_REPO/commits/$1/check-runs" --jq "
+              [.check_runs[] | select(.name == \"$DOCS_CHECK\")] | sort_by(.started_at) | last
+              | if . == null then empty
+                elif .status != \"completed\" then \"pending\"
+                elif .conclusion == \"success\" then \"pass\"
+                else \"fail\" end"
+          }
+
+          # Stops the run, and gives the reason to the Slack step.
+          stuck() {
+            echo "::error::$1"
+            echo "problem=$1" >> "$GITHUB_OUTPUT"
+            exit 1
+          }
+
+          # Does as much as it can now. Sets waiting_for when a build has not passed yet, and
+          # leaves it empty once the notes PR has merged.
+          merge_what_is_ready() {
+            waiting_for=""
+
+            notes_body=$(gh pr view "$NOTES_PR" --repo "$DOCS_REPO" --json body --jq .body | tr -d '\r')
+            if ! docs_prs=$(read_docs_prs_list "$notes_body"); then
+              stuck "Release notes PR #$NOTES_PR has no list of docs PRs to merge. Put the <!-- docs-prs-to-merge --> markers back, with the docs PR links (or - None) between them."
+            fi
+            docs_prs=$(grep -oE 'https://github\.com/[^[:space:])]+/pull/[0-9]+' <<< "$docs_prs" || true)
+            # The Slack step lists these once everything has merged.
+            echo "$docs_prs" > docs-prs.txt
+
+            for docs_pr in $docs_prs; do
+              docs_pr_info=$(gh pr view "$docs_pr" --json state,headRefOid)
+              state=$(jq -r .state <<< "$docs_pr_info")
+              head_sha=$(jq -r .headRefOid <<< "$docs_pr_info")
+              if [ "$state" = "MERGED" ]; then
+                continue
+              fi
+              if [ "$state" = "CLOSED" ]; then
+                stuck "$docs_pr is closed, but v$VERSION links to it. Reopen it, or remove it from the docs PR list of #$NOTES_PR."
+              fi
+
+              result=$(build_result "$head_sha")
+              if [ "$result" = "fail" ]; then
+                stuck "The $DOCS_CHECK check failed on $docs_pr. Nothing after it was merged. Fix it and the next run carries on."
+              fi
+              if [ "$result" != "pass" ]; then
+                waiting_for="the $DOCS_CHECK check on $docs_pr (${result:-not started})"
+                return
+              fi
+
+              gh pr merge "$docs_pr" --squash --match-head-commit "$head_sha"
+              echo "$docs_pr: merged"
+            done
+
+            # The notes PR links to pages the docs PRs added, so its build must have run against them.
+            notes_head_sha=$(gh pr view "$NOTES_PR" --repo "$DOCS_REPO" --json headRefOid --jq .headRefOid)
+            behind_by=$(gh api "repos/$DOCS_REPO/compare/main...$notes_head_sha" --jq .behind_by)
+            if [ "$behind_by" -gt 0 ]; then
+              gh pr update-branch "$NOTES_PR" --repo "$DOCS_REPO"
+              echo "Release notes PR #$NOTES_PR was behind main, so its branch was updated."
+              waiting_for="the $DOCS_CHECK check on release notes PR #$NOTES_PR after its branch update"
+              return
+            fi
+
+            result=$(build_result "$notes_head_sha")
+            if [ "$result" = "fail" ]; then
+              stuck "The $DOCS_CHECK check failed on release notes PR #$NOTES_PR."
+            fi
+            if [ "$result" != "pass" ]; then
+              waiting_for="the $DOCS_CHECK check on release notes PR #$NOTES_PR (${result:-not started})"
+              return
+            fi
+
+            gh pr merge "$NOTES_PR" --repo "$DOCS_REPO" --squash --delete-branch --match-head-commit "$notes_head_sha"
+          }
+
+          give_up_at=$(( $(date +%s) + WAIT_MINUTES * 60 ))
+          while true; do
+            merge_what_is_ready
+            if [ -z "$waiting_for" ]; then
+              echo "Release notes PR #$NOTES_PR merged."
+              echo "live=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            if [ "$(date +%s)" -ge "$give_up_at" ]; then
+              echo "Still waiting for $waiting_for after $WAIT_MINUTES minutes. The next run carries on."
+              exit 0
+            fi
+            echo "Waiting for $waiting_for. Checking again in 30 seconds."
+            sleep 30
+          done
+
+      - name: Tell the experiment channel the docs are live
+        if: steps.merge.outputs.live == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          WEBHOOK: ${{ secrets.EXPERIMENT_RELEASES_SLACK_WEBHOOK_URL }}
+          NOTES_PR: ${{ steps.open-notes.outputs.number }}
+          VERSION: ${{ steps.open-notes.outputs.version }}
+          DOCS_PAGE_URL: ${{ matrix.docs-page-url }}
+        run: |
+          published_at=$(gh release view "$COMPONENT-v$VERSION" --repo "$COMPONENT_REPO" --json publishedAt --jq .publishedAt)
+          seconds=$(( $(date +%s) - $(date -d "$published_at" +%s) ))
+
+          merged_docs=""
+          while read -r docs_pr; do
+            if [ -z "$docs_pr" ]; then
+              continue
+            fi
+            title=$(gh pr view "$docs_pr" --json title --jq .title | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g')
+            merged_docs="$merged_docs<$docs_pr|#${docs_pr##*/}> $title · "
+          done < docs-prs.txt
+          notes_url=$(gh pr view "$NOTES_PR" --repo "$DOCS_REPO" --json url --jq .url)
+          # Docusaurus drops the dots from heading ids, so "### v0.10" is #v010.
+          minor_anchor="v$(tr -d . <<< "${VERSION%.*}")"
+
+          message=":books: *$COMPONENT v$VERSION docs are live*, $(( seconds / 60 ))m $(( seconds % 60 ))s after the release
+          ${merged_docs:+Merged: $merged_docs}<$notes_url|Release notes PR>${DOCS_PAGE_URL:+ · <$DOCS_PAGE_URL#$minor_anchor|Docs page>}"
+          # The docs are merged by now, so a Slack problem must not fail the job.
+          curl -sSf -X POST -H 'Content-type: application/json' --data "$(jq -n --arg text "$message" '{text: $text}')" "$WEBHOOK" \
+            || echo "::warning::Could not post to Slack."
+
+      - name: Start again for the next release
+        if: steps.merge.outputs.live == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.open-notes.outputs.version }}
+        run: |
+          latest_tag=$(git tag --list "$COMPONENT-v*" --sort=v:refname | tail -1)
+          if [ "$latest_tag" = "$COMPONENT-v$VERSION" ]; then
+            echo "v$VERSION is the latest release, so there is nothing more to do."
+            exit 0
+          fi
+          caller_workflow=$(basename "${GITHUB_WORKFLOW_REF%@*}")
+          gh workflow run "$caller_workflow" --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" -f component="$COMPONENT"
+          echo "$latest_tag is waiting, so $caller_workflow was started again for $COMPONENT."
+
+      - name: Tell the experiment channel the docs are stuck
+        if: failure()
+        env:
+          WEBHOOK: ${{ secrets.EXPERIMENT_RELEASES_SLACK_WEBHOOK_URL }}
+          VERSION: ${{ steps.open-notes.outputs.version || steps.release.outputs.version }}
+          CHART_TIMED_OUT: ${{ steps.chart.outputs.timed-out == 'true' }}
+          CHART_SUMMARY: ${{ steps.chart.outputs.summary }}
+          CHART_REPO: ${{ matrix.chart-repo }}
+          NOTES_PR_FAILED: ${{ steps.release.outcome == 'failure' || steps.notes.outcome == 'failure' || steps.pr.outcome == 'failure' }}
+          PROBLEM: ${{ steps.s3.outputs.problem || steps.merge.outputs.problem || 'the docs merge failed' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ "$CHART_TIMED_OUT" = true ]; then
+            message=":warning: *$COMPONENT v$VERSION docs are stuck: no chart release ships it yet*
+          ${CHART_SUMMARY^}. Check the chart release in $CHART_REPO. <$RUN_URL|Run log>"
+          elif [ "$NOTES_PR_FAILED" = true ]; then
+            message=":warning: *$COMPONENT ${VERSION:+v$VERSION }docs are stuck: the release notes PR could not be opened*
+          <$RUN_URL|Run log>"
+          else
+            message=":warning: *$COMPONENT ${VERSION:+v$VERSION }docs are stuck*
+          $PROBLEM <$RUN_URL|Run log>"
+          fi
+          curl -sSf -X POST -H 'Content-type: application/json' --data "$(jq -n --arg text "$message" '{text: $text}')" "$WEBHOOK"
