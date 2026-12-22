@@ -119,6 +119,7 @@ jobs:
             "component": "ske-mcp-server",
             "repo": "syntasso/ske-mcp-server",
             "path": ".",
+            "exclude-paths": ".github/",
             "display-name": "SKE MCP Server",
             "first-version": "0.2.10",
             "bucket-path": "ske-mcp-server",
