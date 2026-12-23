@@ -26,7 +26,22 @@ on:
         required: false
 
 jobs:
+  # syntasso/kratix's branch protection requires this check by name.
   unit-tests-and-lint:
+    runs-on: ubuntu-latest
+    needs: [unit-tests, lint]
+    # Without this the job is skipped when one of them fails, and GitHub counts a skipped check as passed.
+    if: always()
+    steps:
+      - name: Check that the unit tests and lint passed
+        env:
+          UNIT_TESTS: ${{ needs.unit-tests.result }}
+          LINT: ${{ needs.lint.result }}
+        run: |
+          echo "unit tests: ${UNIT_TESTS}, lint: ${LINT}"
+          [ "${UNIT_TESTS}" = "success" ] && [ "${LINT}" = "success" ]
+
+  lint:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout ci repository
@@ -46,6 +61,21 @@ jobs:
           version: v2.14.0
           working-directory: kratix
           args: --config=${{ github.workspace }}/kratix/.golangci-required.yml
+
+  unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout ci repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: syntasso/ci
+      - name: Setup Common Environment
+        uses: ./.github/actions/setup-common
+        with:
+          repository: syntasso/kratix
+          ref: ${{ github.event.inputs.sha }}
+          path: kratix
+          ssh_session: ${{ github.event.inputs.ssh_session }}
       - name: Unit Tests
         run: |
           cd kratix
@@ -53,7 +83,6 @@ jobs:
 
   build-kratix-image:
     runs-on: ubuntu-latest
-    needs: [unit-tests-and-lint]
     steps:
       - name: Checkout ci repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -91,7 +120,6 @@ jobs:
 
   build-quick-start-installer-image:
     runs-on: ubuntu-latest
-    needs: [unit-tests-and-lint]
     steps:
       - name: Checkout ci repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -119,9 +147,10 @@ jobs:
           path: ${{ env.QUICK_START_INSTALLER_TAR }}
           retention-days: 1
 
+  # The cluster tests below wait for the unit tests, so a failing change doesn't start all of them.
   quick-start-test:
     runs-on: ubuntu-latest
-    needs: [build-kratix-image, build-quick-start-installer-image]
+    needs: [unit-tests, build-kratix-image, build-quick-start-installer-image]
     steps:
       - name: Checkout ci repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -165,7 +194,7 @@ jobs:
 
   system-test:
     runs-on: ubuntu-latest
-    needs: [build-kratix-image, build-quick-start-installer-image]
+    needs: [unit-tests, build-kratix-image, build-quick-start-installer-image]
     strategy:
       fail-fast: false
       matrix:
@@ -271,7 +300,7 @@ jobs:
 
   core-test:
     runs-on: ubuntu-latest
-    needs: [build-kratix-image]
+    needs: [unit-tests, build-kratix-image]
     steps:
       - name: Checkout ci repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -327,7 +356,7 @@ jobs:
 
   integration-test-git:
     runs-on: ubuntu-latest
-    needs: [build-kratix-image]
+    needs: [unit-tests, build-kratix-image]
     steps:
       - name: Checkout ci repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -370,7 +399,7 @@ jobs:
 
   integration-test-bucket:
     runs-on: ubuntu-latest
-    needs: [build-kratix-image]
+    needs: [unit-tests, build-kratix-image]
     steps:
       - name: Checkout ci repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -413,7 +442,6 @@ jobs:
 
   integration-test-git-client:
     runs-on: ubuntu-latest
-    needs: [unit-tests-and-lint]
     steps:
       - name: Checkout ci repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
