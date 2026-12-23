@@ -209,7 +209,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        statestore: ${{ fromJSON(inputs.all_tests && '["bucket", "git"]' || '["bucket"]') }}
+        statestore: [bucket, git]
         shard:
           - name: config
             filter: "config-mutating && !promise-v1"
@@ -226,6 +226,15 @@ jobs:
             shard:
               name: promise-v1
               filter: "promise-v1"
+          # The smaller set runs only the rest shard on git. "none" matches nothing.
+          - statestore: ${{ inputs.all_tests && 'none' || 'git' }}
+            shard:
+              name: config
+              filter: "config-mutating && !promise-v1"
+          - statestore: ${{ inputs.all_tests && 'none' || 'git' }}
+            shard:
+              name: destinations
+              filter: "(destination || git-recovery || compound-promise) && !promise-v1"
 
     name: system-test (${{ matrix.statestore }}, ${{ matrix.shard.name }})
     env:
